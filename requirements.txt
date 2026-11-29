@@ -5,7 +5,7 @@
 # JAX (GPU)
 jax[cuda12]
 
-# Vendored JaxMARL (SMAX env + training baselines). Needed by smax_sim.py, run_policy.py and
+# Vendored JaxMARL (SMAX env + training baselines). Needed by simulation.py and
 # fsm_distillation.py with METHOD=dagger. [algs] adds optax, distrax, flashbax, wandb,
 # hydra-core, omegaconf, imageio. The path is relative to this folder.
 -e ../JaxMARL[algs]

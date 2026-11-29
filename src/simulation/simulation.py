@@ -1,15 +1,26 @@
+import os
 import sys
 from pathlib import Path
+
+# Allocate GPU memory as needed instead of grabbing 75% at startup. Windows apps share the GPU
+# under WSL, so the up-front 4.5 GiB often isn't free, and JAX stalls retrying smaller sizes.
+# Must be set before JAX creates its GPU client.
+os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 
 import wandb
 
 wandb.init(mode="disabled")
 
-# Make comp_5801_project/src and JaxMARL/baselines importable regardless of the working directory
+# Make src/ and ../JaxMARL (for baselines/) importable regardless of the working directory
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "JaxMARL"))
 
 import jax
+
+# JaxMARL's transf_qmix.py still calls jax.tree_leaves, which current JAX has removed
+if not hasattr(jax, "tree_leaves"):
+    jax.tree_leaves = jax.tree.leaves
+
 import jax.numpy as jnp
 import numpy as np
 from jaxmarl import make

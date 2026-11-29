@@ -63,12 +63,11 @@ Settings come from env files read by pydantic-settings, not from command-line fl
 | `src/teams/teams_config/.ally_env` | `simulation.py` | Blue team's `ALG`: `ippo`, `iql`, `vdn`, `qmix`, `pqn_vdn`, `transf_qmix` or `shaq` |
 | `src/teams/teams_config/.enemy_env` | `simulation.py` | Red team's `ALG`: `heuristic` (SMAX's built-in AI) or a trained algorithm; `RUN_ID` picks which run's weights |
 | `src/policy/policy_config/envs/.<alg>_env` | `simulation.py` | Hyperparameters of each algorithm (`TOTAL_TIMESTEPS`, then prefixed settings: `QL_` for IQL/VDN/QMIX, `PQN_`, `TQMIX_`, `SHAQ_`; IPPO's are unprefixed) |
-| `src/config/blue_team_policy/.bt_policy_env` | `fsm_distillation.py`, `blue_team_policy/*.py` | Which expert to distil (`ALG`, `MAP_NAME`, `RUN_ID`) and the settings its DAgger rollouts use |
 | `src/config/fsm_distill/.fsm_env` | `fsm_distillation.py` | `METHOD` (`bc`, `dagger`, `tree`, `qbn`), `STUDENT_LABEL`, and each method's settings |
 
-**Keep `.bt_policy_env` in step with `.sim_env` / `.ally_env`.** Training and evaluation use the newer `simulation/` code, but distillation still reads the expert's `ALG`, `MAP_NAME` and `RUN_ID` from `.bt_policy_env` and plays DAgger episodes through `blue_team_policy/run_policy.py`. If the two disagree, the student is distilled from a different expert than the one you just trained.
+Distillation uses the same expert as `simulation.py`: the blue team's `ALG` from `.ally_env`, on `MAP_NAME` from `.sim_env`, from the run `RUN_ID` (else the newest run with weights). Setting `ALG` / `MAP_NAME` in `.fsm_env` distils a different expert instead. Its DAgger games are always against the heuristic red team, whatever `.enemy_env` says.
 
-Environment options (`ENV_KWARGS`: `see_enemy_actions`, `walls_cause_death`, `attack_mode`) are nested, so they can't be set in an env file. Edit them in `simulation_config.py` (and `blue_team_policy_config.py`, which distillation uses). Changing them changes the observation size, so existing weights will no longer load.
+Environment options (`ENV_KWARGS`: `see_enemy_actions`, `walls_cause_death`, `attack_mode`) are nested, so they can't be set in an env file. Edit them in `src/simulation/simulation_config/simulation_config.py`. Changing them changes the observation size, so existing weights will no longer load.
 
 ---
 
@@ -114,7 +113,7 @@ Tips:
 python src/fsm_distillation/fsm_distillation.py
 ```
 
-It loads `eval/demos.npz` from the expert's run (chosen by `.bt_policy_env`), holds out whole episodes for validation, and trains the student selected by `METHOD` in `.fsm_env`:
+It loads `eval/demos.npz` from the expert's run (see section 2), holds out whole episodes for validation, and trains the student selected by `METHOD` in `.fsm_env`:
 
 | `METHOD` | Needs SMAX/JAX? | Output in `students/<METHOD>_<time>[_<STUDENT_LABEL>]/` |
 |---|---|---|
@@ -138,7 +137,7 @@ policy = ActorCriticPolicy(**saved["data"])
 policy.load_state_dict(saved["state_dict"])
 ```
 
-`python src/pipeline.py` runs the expert evaluation (`blue_team_policy/run_policy.py`, configured by `.bt_policy_env`) and then distillation in one go. It does not train.
+`python src/pipeline.py` runs `simulation.py` (training and/or evaluation, as `TRAIN` / `EVALUATE` say) and then distillation in one go. With `RUN_ID` unset, it distils the run it just trained.
 
 ---
 
@@ -179,12 +178,11 @@ rl_fsm/
 │   ├── policy/                       policy wrappers for each algorithm and for FSMs; per-algorithm envs/
 │   ├── fsm_distillation/             bc / dagger / tree / qbn students (fsm_distillation.py, tree_policy.py,
 │   │                                 qbn_fsm.py, mmn.py) and their README
-│   ├── blue_team_policy/             older train (smax_sim.py) / evaluate (run_policy.py) scripts; still
-│   │                                 used by distillation for DAgger rollouts and by pipeline.py
-│   ├── config/                       .bt_policy_env and .fsm_env with their pydantic settings classes
+│   ├── config/fsm_distill/           .fsm_env and its pydantic settings class
+│   ├── blue_team_policy/results/     weights and demos from before run folders existed
 │   ├── run_dirs.py                   output/ run-folder layout
 │   ├── replay_export.py              replay JSON format for the viewer
-│   ├── pipeline.py                   evaluate + distil in one command
+│   ├── pipeline.py                   train / evaluate + distil in one command
 │   └── output/                       all runs (git-ignored)
 └── viz/                              results viewer (FastAPI server + static web page)
 ```

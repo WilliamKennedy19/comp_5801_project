@@ -58,7 +58,7 @@ class TreeStudent:
         return scores.argmax(axis=-1)
 
     def __call__(self, obs_batch: np.ndarray, avail_batch: np.ndarray) -> np.ndarray:
-        """Student interface used by run_policy's episode runner. Keeps each unit's leaf in
+        """Student interface used by Simulation's episode runner. Keeps each unit's leaf in
         self.state, so replays can show which rule fired."""
         self.state = self.tree.apply(obs_batch.reshape(len(obs_batch), -1))
         return self.predict(obs_batch, avail_batch).astype(np.int32)

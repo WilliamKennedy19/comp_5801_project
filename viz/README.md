@@ -3,8 +3,8 @@
 A local web app for looking at the pipeline's results. It only reads files and never trains or runs SMAX, so it starts instantly and needs no GPU.
 
 ```bash
-cd ~/comp_5801_project/rl_fsm
-comp_5801_project/.venv/bin/python comp_5801_project/viz/server.py
+cd rl_fsm
+.venv/bin/python viz/server.py
 # open http://127.0.0.1:8050   (PORT=8060 ... to change the port)
 ```
 
@@ -29,7 +29,7 @@ Each `fsm_distillation.py` run saves to its own folder, `output/<map>/<alg>/<run
 
 ## Where the data comes from
 
-- `run_policy.py` saves the first `REPLAY_EPISODES` (`.bt_policy_env`) expert episodes as replays.
+- `simulation.py` saves the first `REPLAY_EPISODES` (`.sim_env`) expert episodes as replays when it evaluates.
 - `fsm_distillation.py` saves the first `REPLAY_EPISODES` (`.fsm_env`) of the student's final solo episodes as replays, and `<method>_<alg>_<map>_metrics.json` with the BC epochs, DAgger rounds and final result.
 - Students saved before the metrics file existed show in tab 2 without curves; re-run `fsm_distillation.py` to get them.
 

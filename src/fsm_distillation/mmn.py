@@ -499,7 +499,7 @@ class MMNPolicy:
                          for s, avail in zip(nxt, avail_batch)], dtype=np.int32)
 
     def __call__(self, obs_batch: np.ndarray, avail_batch: np.ndarray) -> np.ndarray:
-        """Student interface used by run_policy's episode runner."""
+        """Student interface used by Simulation's episode runner."""
         return self.step(obs_batch, avail_batch)
 
 

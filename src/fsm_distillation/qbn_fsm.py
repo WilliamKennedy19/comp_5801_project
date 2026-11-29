@@ -378,7 +378,7 @@ class FSMPolicy:
         return int(np.flatnonzero(avail)[0])
 
     def __call__(self, obs_batch: np.ndarray, avail_batch: np.ndarray) -> np.ndarray:
-        """Student interface used by run_policy's episode runner."""
+        """Student interface used by Simulation's episode runner."""
         codes = encode(self.obs_qbn, obs_batch.reshape(len(obs_batch), -1), self.device)
         obs_ids, _ = self.obs_book.lookup(codes)
         if self.state is None:

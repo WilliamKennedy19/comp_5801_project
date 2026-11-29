@@ -75,7 +75,7 @@ async function renderBlue() {
     { label: "Env steps", num: true, get: e => e.env_steps ? fmt.compact(e.env_steps) : "—" },
     { label: "Training win rate is", get: e => e.win_rate_kind },
     { label: "Demos", get: e => e.demos ? `<span class="ok">saved</span>` : `<span class="tag">none</span>` },
-  ], rows) : `<div class="empty">No trained experts yet. Train one with <code>smax_sim.py</code>; it saves to <code>src/output/&lt;map&gt;/&lt;alg&gt;/&lt;run&gt;/train</code>.</div>`;
+  ], rows) : `<div class="empty">No trained experts yet. Train one with <code>simulation.py</code>; it saves to <code>src/output/&lt;map&gt;/&lt;alg&gt;/&lt;run&gt;/train</code>.</div>`;
   $("#experts-table").querySelectorAll("[data-plot]").forEach(cb => cb.addEventListener("change", () => {
     cb.checked ? state.plotted.add(cb.dataset.plot) : state.plotted.delete(cb.dataset.plot);
     renderBlue(); renderBlueCharts();
@@ -99,12 +99,12 @@ function renderDemos(demos, anyDemos) {
         ${stat((d.episode_lengths.reduce((a, b) => a + b, 0) / d.episode_lengths.length).toFixed(1), "mean episode length")}
         ${stat(d.obs_dim, "observation size")}
       </div>
-      ${d.has_hidden ? "" : `<p class="warn">⚠ No GRU hidden states in this file, so <code>METHOD=qbn</code> can't use it. Re-save with <code>run_policy.py</code>.</p>`}
-      ${d.episodes < 100 ? `<p class="warn">⚠ Only ${d.episodes} episodes. Use ~200 (<code>EPISODES</code> in <code>.bt_policy_env</code>) for stable students.</p>` : ""}
+      ${d.has_hidden ? "" : `<p class="warn">⚠ No GRU hidden states in this file, so <code>METHOD=qbn</code> can't use it. Re-save with <code>simulation.py</code> (<code>TRAIN=False</code>).</p>`}
+      ${d.episodes < 100 ? `<p class="warn">⚠ Only ${d.episodes} episodes. Use ~200 (<code>EPISODES</code> in <code>.sim_env</code>) for stable students.</p>` : ""}
       <h3 style="margin-top:12px">Which actions the expert chose</h3>
       <div id="demo-bars-${i}"></div>
     </div>`).join("") : `<div class="empty">${anyDemos ? "Tick <b>Plot</b> on a run with demos to see them." :
-      `No demonstrations for ${state.blueMap ?? "this map"}. Save them with <code>run_policy.py</code> (<code>SAVE_DEMOS=True</code>).`}</div>`;
+      `No demonstrations for ${state.blueMap ?? "this map"}. Save them with <code>simulation.py</code> (<code>SAVE_DEMOS=True</code>).`}</div>`;
   demos.forEach((d, i) => {
     const total = d.action_counts.reduce((a, b) => a + b, 0) || 1;
     hbars($(`#demo-bars-${i}`), d.action_names.map((n, a) => ({
@@ -465,7 +465,7 @@ async function renderPolicy() {
     $("#policy-student").innerHTML = "";
     body.innerHTML = `<div class="empty">No interpretable model yet. Set <code>METHOD=tree</code> or <code>METHOD=qbn</code> in
       <code>config/fsm_distill/.fsm_env</code> and run <code>fsm_distillation.py</code>.<br>
-      <code>qbn</code> needs demos with hidden states: re-save them with <code>run_policy.py</code> first.</div>`;
+      <code>qbn</code> needs demos with hidden states: re-save them with <code>simulation.py</code> first.</div>`;
     return;
   }
   if (!experts[state.policy.expert]) state.policy.expert = keys[0];
@@ -833,7 +833,7 @@ function renderReplayList() {
   if (!state.replays.length) {
     for (const el of [runSel, stuSel, epSel]) el.innerHTML = "";
     $("#replay-body").innerHTML = `<div class="empty">No replays yet. They are saved to <code>src/output/&lt;map&gt;/&lt;alg&gt;/&lt;time&gt;/</code> by
-      <code>run_policy.py</code> (first <code>REPLAY_EPISODES</code> episodes of the expert) and by <code>fsm_distillation.py</code>
+      <code>simulation.py</code> (first <code>REPLAY_EPISODES</code> episodes of the expert) and by <code>fsm_distillation.py</code>
       (the student's final solo episodes).</div>`;
     return;
   }

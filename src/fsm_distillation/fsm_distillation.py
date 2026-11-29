@@ -1,7 +1,7 @@
 """Distil a trained blue-team policy into a smaller, more interpretable one.
 
-The expert's demonstrations come from blue_team_policy/run_policy.py, which saves one row per alive
-blue agent per step: "obs", "avail" (legal-action mask), "acts", the expert's recurrent state
+The expert's demonstrations come from simulation/simulation.py (EVALUATE=True), which saves one row
+per alive blue agent per step: "obs", "avail" (legal-action mask), "acts", the expert's recurrent state
 "hidden", and "agent"/"step"/"episode" ids. Every unit is one sample, so a single shared student
 is learned for all units.
 
@@ -13,19 +13,27 @@ METHOD selects the student (config/fsm_distill/.fsm_env):
   qbn     finite-state machine extracted from the expert's recurrent memory with quantised
           bottleneck networks (Koul et al., 2019; qbn_fsm.py)
 
-imitation's DAggerTrainer needs a single-agent gymnasium env, so the DAgger rounds are run here on
-top of run_policy's episode runner, reusing imitation's bc.BC and LinearBetaSchedule.
+The expert is the blue team's ALG (teams/teams_config/.ally_env) on MAP_NAME, from the run RUN_ID
+(simulation/simulation_config/.sim_env), else the newest run with trained weights: the same run
+simulation.py evaluates. ALG / MAP_NAME in .fsm_env override them.
 
-Usage:
-    python comp_5801_project/src/blue_team_policy/run_policy.py
-    python comp_5801_project/src/fsm_distillation/fsm_distillation.py
+imitation's DAggerTrainer needs a single-agent gymnasium env, so the DAgger rounds are run here on
+top of Simulation's episode runner, reusing imitation's bc.BC and LinearBetaSchedule.
+
+Usage (from rl_fsm/):
+    python src/simulation/simulation.py
+    python src/fsm_distillation/fsm_distillation.py
 """
 
 import json
+import os
 import sys
 from pathlib import Path
 
-# Make config/ and this folder's modules importable regardless of the working directory
+# Allocate GPU memory as needed (see simulation.py); set before anything loads JAX
+os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+
+# Make src/ and this folder's modules importable regardless of the working directory
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -34,16 +42,16 @@ import numpy as np
 import replay_export
 import run_dirs
 import torch as th
-from config.blue_team_policy.blue_team_policy_config import SimulationConfiguration
 from config.fsm_distill.fsm_distill_config import FSMDistillationConfiguration
 from imitation.algorithms import bc, dagger
 from imitation.data import types
+from simulation.simulation_config.simulation_config import SimulationConfiguration
 from stable_baselines3.common.policies import ActorCriticPolicy
+from teams.teams_config.team_config import AllyConfiguration, EnemyConfiguration
 
 # Demos and students live in the expert's run folder (output/<MAP>/<ALG>/<run_id>/{eval,students});
 # these older locations are only used for demos saved before run folders existed
-BLUE_TEAM_DIR = Path(__file__).resolve().parents[1] / "blue_team_policy"
-DEMOS_DIR = BLUE_TEAM_DIR / "results" / "demos"
+DEMOS_DIR = run_dirs.LEGACY_DEMOS_DIR
 STUDENT_DIR = Path(__file__).resolve().parent / "results" / "models"
 
 # Per-row arrays in the demos; the rest (episode_won, feature_names, action_names) are per-file
@@ -81,22 +89,22 @@ def log_history(phase: str, offset: int = 0):
 
 
 def resolve_expert(cfg: FSMDistillationConfiguration) -> FSMDistillationConfiguration:
-    """Fill in ALG / MAP_NAME from .bt_policy_env when .fsm_env leaves them unset."""
-    blue_team = SimulationConfiguration()
-    return cfg.model_copy(
-        update={"ALG": cfg.ALG or blue_team.ALG, "MAP_NAME": cfg.MAP_NAME or blue_team.MAP_NAME}
-    )
+    """Fill in ALG from .ally_env and MAP_NAME from .sim_env when .fsm_env leaves them unset."""
+    return cfg.model_copy(update={
+        "ALG": cfg.ALG or AllyConfiguration().ALG,
+        "MAP_NAME": cfg.MAP_NAME or SimulationConfiguration().MAP_NAME,
+    })
 
 
 def expert_run_dir(cfg: FSMDistillationConfiguration) -> Path | None:
-    """The expert's run folder (output/<MAP>/<ALG>/<run_id>): RUN_ID from .bt_policy_env, else the
-    newest run with trained weights. This is the run run_policy.py evaluates and the expert
+    """The expert's run folder (output/<MAP>/<ALG>/<run_id>): RUN_ID from .sim_env, else the
+    newest run with trained weights. This is the run simulation.py evaluates and the expert
     DAgger uses, so demos, expert and student replays all belong to the same run."""
     return run_dirs.find_run(cfg.MAP_NAME, cfg.ALG, SimulationConfiguration().RUN_ID)
 
 
 def load_demos(cfg: FSMDistillationConfiguration) -> dict[str, np.ndarray]:
-    """Load the expert's demonstrations saved by run_policy.py."""
+    """Load the expert's demonstrations saved by simulation.py's evaluation."""
     if cfg.DEMOS_PATH:
         path = Path(cfg.DEMOS_PATH)
     elif (run_dir := expert_run_dir(cfg)) is not None:
@@ -104,7 +112,8 @@ def load_demos(cfg: FSMDistillationConfiguration) -> dict[str, np.ndarray]:
     else:  # demos saved before run folders existed
         path = DEMOS_DIR / f"{cfg.ALG}_{cfg.MAP_NAME}_demos.npz"
     if not path.exists():
-        sys.exit(f"No demonstrations at {path}. Save them first with blue_team_policy/run_policy.py.")
+        sys.exit(f"No demonstrations at {path}. Save them first with simulation/simulation.py "
+                 "(EVALUATE=True, SAVE_DEMOS=True).")
     with np.load(path) as f:
         demos = {k: f[k] for k in f.files}
     print(f"Loaded {len(demos['acts'])} expert (obs, action) pairs from {path}")
@@ -118,7 +127,7 @@ def split_demos(demos: dict, val_fraction: float, rng: np.random.Generator) -> t
     be validated on near-copies of its training data.
     """
     if "episode" not in demos:
-        sys.exit("Demos have no episode ids. Re-save them with blue_team_policy/run_policy.py.")
+        sys.exit("Demos have no episode ids. Re-save them with simulation/simulation.py (TRAIN=False).")
 
     episodes = rng.permutation(np.unique(demos["episode"]))
     n_val = max(1, int(len(episodes) * val_fraction))
@@ -135,7 +144,7 @@ def split_demos(demos: dict, val_fraction: float, rng: np.random.Generator) -> t
 
 
 def names(demos: dict, key: str) -> list[str] | None:
-    """Feature or action names saved by run_policy.py (None for demos saved before they were)."""
+    """Feature or action names saved with the demos (None for demos saved before they were)."""
     return [str(n) for n in demos[key]] if key in demos else None
 
 
@@ -274,7 +283,8 @@ def train_bc(cfg: FSMDistillationConfiguration, train_demos: dict, val_demos: di
 
 
 def make_expert_runner(cfg: FSMDistillationConfiguration):
-    """The trained expert's episode runner from blue_team_policy/run_policy.py.
+    """The trained expert's episode runner: Simulation.make_episode_runner on the expert's run,
+    always against the heuristic red team (whatever .enemy_env says) and acting greedily.
 
     Imported here rather than at the top so METHOD=bc never loads JAX or the SMAX env.
 
@@ -282,12 +292,19 @@ def make_expert_runner(cfg: FSMDistillationConfiguration):
         tuple: (env, run_episode), run_episode(rng, student=None, beta=1.0, record=None)
             -> (state_seq, won, blue_return, demos).
     """
-    sys.path.insert(0, str(BLUE_TEAM_DIR))
-    from run_policy import load_trained_params, make_episode_runner, match_network_sizes
+    from simulation.simulation import Simulation
+    from teams.team import Ally, Enemy
 
-    bt_cfg = SimulationConfiguration(ALG=cfg.ALG, MAP_NAME=cfg.MAP_NAME).train_config()
-    params = load_trained_params(bt_cfg)
-    return make_episode_runner(match_network_sizes(bt_cfg, params), params, greedy=True)
+    sim = Simulation(
+        SimulationConfiguration(MAP_NAME=cfg.MAP_NAME),
+        ally=Ally(AllyConfiguration(ALG=cfg.ALG)),
+        enemy=Enemy(EnemyConfiguration(ALG="heuristic")),
+    )
+    run_dir = sim.resolve_run()
+    env = sim.make_env()
+    policy = sim.ally.load_policy(env, sim.train_config(), cfg.MAP_NAME, run_id=run_dir.name, greedy=True)
+    print(f"Expert: {run_dir / run_dirs.WEIGHTS}")
+    return env, sim.make_episode_runner(env, policy)
 
 
 def play_episodes(run_episode, keys, student, beta: float, replay: dict | None = None
@@ -343,7 +360,7 @@ def run_dagger(cfg: FSMDistillationConfiguration, student, train_demos: dict, va
     Returns:
         float: the final student's win rate playing alone.
     """
-    import jax  # after run_policy has set XLA_PYTHON_CLIENT_PREALLOCATE
+    import jax
 
     env, run_episode = make_expert_runner(cfg)
 
@@ -443,7 +460,7 @@ def run_qbn_fsm(cfg: FSMDistillationConfiguration, demos: dict, train: dict, val
     import qbn_fsm as q
 
     if "hidden" not in train:
-        sys.exit("Demos have no hidden states. Re-save them with blue_team_policy/run_policy.py.")
+        sys.exit("Demos have no hidden states. Re-save them with simulation/simulation.py (TRAIN=False).")
 
     device = th.device("cuda" if th.cuda.is_available() else "cpu")
     flat = lambda x: x.reshape(len(x), -1).astype(np.float32)

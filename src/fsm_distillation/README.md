@@ -13,24 +13,24 @@ Two methods are available, selected with `METHOD` in `config/fsm_distill/.fsm_en
 
 `bc` and `dagger` produce networks. `tree` and `qbn` produce interpretable policies.
 
-**Demos must include hidden states** for `qbn`. Demos saved before this change don't have them, so re-save with `run_policy.py`.
+**Demos must include hidden states** for `qbn`. Demos saved before this change don't have them, so re-save them with `simulation.py` (`TRAIN=False`).
 
 ---
 
 ## 1. Running it
 
 ```bash
-cd ~/comp_5801_project/rl_fsm
-source comp_5801_project/.venv/bin/activate
+cd rl_fsm
+source .venv/bin/activate
 
-# 1. Save expert demonstrations into the run's eval/ (needs a trained run from smax_sim.py)
-python comp_5801_project/src/blue_team_policy/run_policy.py
+# 1. Train the expert and save its demonstrations into the run's eval/ (TRAIN=False to only evaluate)
+python src/simulation/simulation.py
 
 # 2. Distil
-python comp_5801_project/src/fsm_distillation/fsm_distillation.py
+python src/fsm_distillation/fsm_distillation.py
 ```
 
-**Which run.** Distillation uses the expert's run folder `src/output/<MAP_NAME>/<ALG>/<run_id>/`. That is `RUN_ID` from `.bt_policy_env`, or by default the newest run with trained weights. It reads that run's `eval/demos.npz` and expert weights, and saves each distillation into a new folder of its own, `students/<METHOD>_<YYYYMMDD-HHMMSS>[_<STUDENT_LABEL>]/` (e.g. `students/qbn_20261120-101500_h4_o5/`), so nothing is overwritten:
+**Which run.** Distillation uses the expert's run folder `src/output/<MAP_NAME>/<ALG>/<run_id>/`. That is `RUN_ID` from `.sim_env`, or by default the newest run with trained weights. It reads that run's `eval/demos.npz` and expert weights, and saves each distillation into a new folder of its own, `students/<METHOD>_<YYYYMMDD-HHMMSS>[_<STUDENT_LABEL>]/` (e.g. `students/qbn_20261120-101500_h4_o5/`), so nothing is overwritten:
 
 | File | Method |
 |---|---|
@@ -49,7 +49,7 @@ Load a network student with (`ActorCriticPolicy.load` fails under recent PyTorch
 ```python
 import torch as th
 from stable_baselines3.common.policies import ActorCriticPolicy
-saved = th.load("comp_5801_project/src/output/3m/vdn/<run_id>/students/dagger_<time>/dagger_vdn_3m.zip",
+saved = th.load("src/output/3m/vdn/<run_id>/students/dagger_<time>/dagger_vdn_3m.zip",
                 weights_only=False)
 policy = ActorCriticPolicy(**saved["data"])
 policy.load_state_dict(saved["state_dict"])
@@ -59,7 +59,7 @@ policy.load_state_dict(saved["state_dict"])
 
 ## 2. The data
 
-`run_policy.py` plays the expert against the heuristic red team and saves `blue_team_policy/results/demos/<ALG>_<MAP_NAME>_demos.npz`. It has **one row per alive blue unit per step**:
+`simulation.py` (with `EVALUATE=True`) plays the expert against the heuristic red team and saves `<run>/eval/demos.npz`. It has **one row per alive blue unit per step**:
 
 | Key | Shape | Meaning |
 |---|---|---|
@@ -127,7 +127,7 @@ Early rounds stay close to the expert's behaviour, so episodes don't collapse wh
 
 At the end, the student plays `DAGGER_EVAL_EPISODES` episodes alone (β = 0) to measure its win rate.
 
-imitation's own `DAggerTrainer` expects a single-agent gymnasium environment. SMAX is a multi-agent JAX environment, so the DAgger loop is written here on top of `run_policy`'s episode runner, reusing imitation's `bc.BC` and `LinearBetaSchedule`.
+imitation's own `DAggerTrainer` expects a single-agent gymnasium environment. SMAX is a multi-agent JAX environment, so the DAgger loop is written here on top of `Simulation`'s episode runner, reusing imitation's `bc.BC` and `LinearBetaSchedule`.
 
 ---
 
@@ -174,7 +174,7 @@ Student alone: win_rate 0.700 over 20 episodes
 
 | Metric | Definition | How to read it |
 |---|---|---|
-| `win_rate` | Fraction of `DAGGER_EVAL_EPISODES` episodes won by the student alone (β = 0) against the heuristic red team. | **The headline result.** Compare it with the expert's win rate from `run_policy.py`. With 20 episodes the uncertainty is large (about ±0.1 at 70%), so use more episodes for reported numbers. |
+| `win_rate` | Fraction of `DAGGER_EVAL_EPISODES` episodes won by the student alone (β = 0) against the heuristic red team. | **The headline result.** Compare it with the expert's win rate in `<run>/eval/summary.json`. With 20 episodes the uncertainty is large (about ±0.1 at 70%), so use more episodes for reported numbers. |
 
 `METHOD=bc` does not play any episodes, so it reports only the agreement metrics. To get a BC student's win rate, run DAgger with `DAGGER_ROUNDS=0` (the final evaluation then plays the BC student alone), or play the saved student in SMAX.
 
@@ -189,7 +189,7 @@ Student alone: win_rate 0.700 over 20 episodes
 
 | Setting | Current | Default | Meaning |
 |---|---|---|---|
-| `ALG` / `MAP_NAME` | unset | unset | Expert to clone. Unset uses `ALG`/`MAP_NAME` from `.bt_policy_env`. |
+| `ALG` / `MAP_NAME` | unset | unset | Expert to clone. Unset uses `ALG` from `.ally_env` and `MAP_NAME` from `.sim_env`. |
 | `DEMOS_PATH` | unset | unset | Explicit demos file; overrides `ALG`/`MAP_NAME`. |
 | `BC_HIDDEN_SIZES` | [128, 128] | [64, 64] | Student hidden layers. Bigger fits the expert more closely but is harder to turn into an FSM. |
 | `BC_EPOCHS` | 300 | 100 | Passes over the demos in the initial BC phase. |
@@ -221,7 +221,7 @@ Student alone: win_rate 0.700 over 20 episodes
 
 **Tuning tips**
 - `masked` keeps rising when BC finishes: more `BC_EPOCHS`, or a larger `BC_LR`.
-- Training agreement is high but validation is low (overfitting): more demonstration episodes in `run_policy.py`, a smaller student, or some `BC_L2_WEIGHT`.
+- Training agreement is high but validation is low (overfitting): more demonstration episodes (`EPISODES` in `.sim_env`), a smaller student, or some `BC_L2_WEIGHT`.
 - Student-alone win rate is far below the expert's: more `DAGGER_ROUNDS` or `DAGGER_EPISODES_PER_ROUND`.
 - Before reporting a number, raise `DAGGER_EVAL_EPISODES` to 100 or more.
 

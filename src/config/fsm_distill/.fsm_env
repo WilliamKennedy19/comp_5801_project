@@ -2,8 +2,8 @@
 # Expert to clone
 # ---------------------------------------------------------------------------
 # Selects blue_team_policy/results/demos/<ALG>_<MAP_NAME>_demos.npz, saved by
-# blue_team_policy/run_policy.py. Leave unset to use ALG / MAP_NAME from
-# config/blue_team_policy/.bt_policy_env; set them only to clone a different expert
+# simulation/simulation.py. Leave unset to use ALG from teams/teams_config/.ally_env and
+# MAP_NAME from simulation/simulation_config/.sim_env; set them only to clone a different expert
 # ALG=vdn
 # MAP_NAME=5m_vs_6m
 # Explicit .npz path instead; overrides ALG/MAP_NAME when set

@@ -2,7 +2,7 @@
 
 It only reads files; it never trains or runs SMAX. Start it from the repository root (rl_fsm/):
 
-    comp_5801_project/.venv/bin/python comp_5801_project/viz/server.py      # http://127.0.0.1:8050
+    .venv/bin/python viz/server.py      # http://127.0.0.1:8050
 
 Where it looks (see src/run_dirs.py):
     output/<map>/<alg>/<run_id>/    run.json, train/{weights.safetensors, metrics.csv},
@@ -11,7 +11,7 @@ Where it looks (see src/run_dirs.py):
                                     (older students sit directly in students/)
     blue_team_policy/results/{models,demos}, fsm_distillation/results/models   (older layout)
 
-Set SMAX_VIZ_SRC to read a different copy of comp_5801_project/src (same folder layout).
+Set SMAX_VIZ_SRC to read a different copy of src/ (same folder layout).
 """
 
 import csv

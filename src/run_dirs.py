@@ -2,10 +2,10 @@
 
     output/<MAP_NAME>/<ALG>/<run_id>/
         run.json                 config, status, timings, final training win rate
-        train/                   smax_sim.py
+        train/                   simulation.py (TRAIN=True)
             weights.safetensors  the expert's agent network
             metrics.csv          per-update training metrics
-        eval/                    run_policy.py (overwritten by each evaluation of this run)
+        eval/                    simulation.py (EVALUATE=True; overwritten by each evaluation of this run)
             summary.json         win rate, returns, episode lengths
             demos.npz            expert demonstrations for distillation
             expert_ep<i>.json    replays for the visualizer
