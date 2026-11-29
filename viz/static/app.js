@@ -20,6 +20,8 @@ const state = {
   policy: { expert: null, student: null, highlight: null },  // expertKey, student id, state/leaf from a replay
   distillExpert: "all",
   distillOpen: new Set(),  // expert keys expanded in the Students table
+  red: [], redMap: null,
+  redPlotted: new Set(),  // red run ids shown in the red team's charts
 };
 // Each expert run on a map keeps one color (by its position in that map's run list)
 const mapRuns = map => state.experts.filter(e => e.map === map);
@@ -37,6 +39,7 @@ function showTab(name) {
   if (name === "blue") renderBlueCharts();
   if (name === "distill") renderDistillCharts();
   if (name === "policy") renderPolicy();
+  if (name === "red") renderRedCharts();
 }
 document.querySelectorAll(".tabs button").forEach(b => b.addEventListener("click", () => showTab(b.dataset.tab)));
 
@@ -49,10 +52,10 @@ function table(cols, rows) {
 // Stage 1: blue team
 // ---------------------------------------------------------------------------
 
-function defaultPlotted() {
+function defaultPlotted(entries = state.experts) {
   // newest run of each algorithm on each map
   const newest = {};
-  for (const e of state.experts) if (e.metrics) newest[`${e.map}|${e.alg}`] = e.id;
+  for (const e of entries) if (e.metrics) newest[`${e.map}|${e.alg}`] = e.id;
   return new Set(Object.values(newest));
 }
 
@@ -137,6 +140,92 @@ async function renderBlueCharts() {
   const empty = mapRuns(state.blueMap).some(e => e.metrics) ? "Tick <b>Plot</b> on a run above." : "No training metrics for this map.";
   lineChart($("#chart-winrate"), series("win_rate"), { xLabel: "env steps", yMin: 0, yMax: 1, yFmt: fmt.pct, empty });
   lineChart($("#chart-returns"), series("returns", true), { xLabel: "env steps", yFmt: fmt.num, empty });
+}
+
+// ---------------------------------------------------------------------------
+// Stage 4: red team trained against a blue FSM (TRAIN_TEAM=red_team)
+// ---------------------------------------------------------------------------
+
+const redRuns = map => state.red.filter(e => e.map === map);
+const redColor = e => `var(--s${redRuns(e.map).indexOf(e) % 8 + 1})`;
+// The student entry (from /api/students) of the FSM a red run played against
+const fsmStudent = e => e.opponent_fsm?.id ? state.students.find(s => s.id === e.opponent_fsm.id) : null;
+/** "FSM 20 Nov 2026, 20:18:53 · qbn-1-2 · from VDN on 3m" */
+const fsmLabel = f => !f ? "—" : !f.id ? f.path
+  : `FSM ${f.student_id ? prettyTime(f.student_id.slice("qbn_".length)) : "older, unversioned"} · from ${ALG_LABEL(f.alg)} on ${f.map}`;
+
+function renderRed() {
+  const maps = [...new Set(state.red.map(e => e.map))];
+  if (!maps.includes(state.redMap)) state.redMap = maps[0] ?? null;
+  const seg = $("#red-maps");
+  seg.innerHTML = maps.length > 1 ? `<label>Map</label><div class="seg">${maps.map(m =>
+    `<button data-map="${m}" class="${m === state.redMap ? "active" : ""}">${m}</button>`).join("")}</div>` : "";
+  seg.querySelectorAll("button").forEach(b => b.addEventListener("click", () => { state.redMap = b.dataset.map; renderRed(); renderRedCharts(); }));
+
+  const rows = redRuns(state.redMap);
+  if (!rows.length) {
+    $("#red-table").innerHTML = `<div class="empty">No red team runs yet. In <code>.sim_env</code> set <code>TRAIN_TEAM=red_team</code>;
+      in <code>.blue_env</code> set <code>ALG=fsm</code> and <code>FSM_PATH</code> to a qbn student folder; in <code>.red_env</code> set
+      <code>ALG=vdn</code> (or iql / qmix); then run <code>simulation.py</code>. Runs appear here once training has saved its weights.</div>`;
+    $("#red-opponents").innerHTML = `<div class="empty">The FSM each red run trained against is shown here.</div>`;
+    return;
+  }
+  $("#red-table").innerHTML = table([
+    { label: "Plot", get: e => e.metrics ? `<input type="checkbox" data-redplot="${e.id}" ${state.redPlotted.has(e.id) ? "checked" : ""} aria-label="plot ${e.alg} ${e.run_id}">` : "" },
+    { label: "Red algorithm", get: e => `<i class="swatch" style="background:${redColor(e)}"></i>${ALG_LABEL(e.alg)}` },
+    { label: "Run", get: e => `${prettyTime(e.run_id)}${e.status && e.status !== "trained" ? ` <span class="tag">${e.status}</span>` : ""}` },
+    { label: "Against", get: e => fsmLabel(e.opponent_fsm) },
+    { label: "Final win rate", num: true, get: e => pct(e.final_win_rate) },
+    { label: "Best", num: true, get: e => pct(e.best_win_rate) },
+    { label: "Evaluated", num: true, get: e => e.eval_win_rate == null ? "—" : `${pct(e.eval_win_rate)} <span class="n">/${e.eval_episodes} ep</span>` },
+    { label: "Mean length", num: true, get: e => e.eval_mean_length == null ? "—" : e.eval_mean_length.toFixed(1) },
+    { label: "Env steps", num: true, get: e => e.env_steps ? fmt.compact(e.env_steps) : "—" },
+  ], rows);
+  $("#red-table").querySelectorAll("[data-redplot]").forEach(cb => cb.addEventListener("change", () => {
+    cb.checked ? state.redPlotted.add(cb.dataset.redplot) : state.redPlotted.delete(cb.dataset.redplot);
+    renderRed(); renderRedCharts();
+  }));
+
+  // One block per distinct FSM opponent on this map
+  const fsms = {};
+  for (const e of rows) if (e.opponent_fsm) (fsms[e.opponent_fsm.id ?? e.opponent_fsm.path] ??= { f: e.opponent_fsm, runs: [] }).runs.push(e);
+  $("#red-opponents").innerHTML = Object.values(fsms).map(({ f, runs }) => {
+    const s = fsmStudent(runs[0]), fin = s?.final || {};
+    return `<div class="demo-block">
+      <h3>${fsmLabel(f)} <span class="tag">${runs.length} red run${runs.length > 1 ? "s" : ""}</span></h3>
+      ${s ? `<div class="stats">
+          ${stat(fin.states ?? "—", "states")}
+          ${stat(fin.obs_symbols ?? "—", "observation symbols")}
+          ${stat(pct(fin.closed_loop_accuracy), "agreement with its expert")}
+          ${stat(pct(fin.win_rate), "win rate vs heuristic red")}
+        </div>
+        <p class="note">Distilled from the ${ALG_LABEL(f.alg)} expert in run ${f.run_id}.
+          <button class="btn" data-openfsm="${s.id}">Open in FSM view</button></p>`
+        : `<p class="warn">⚠ This FSM is no longer in its students folder (${f.path}).</p>`}
+    </div>`;
+  }).join("") || `<div class="empty">These runs don't record which FSM they played (run.json has no <code>blue_fsm</code>).</div>`;
+  $("#red-opponents").querySelectorAll("[data-openfsm]").forEach(b =>
+    b.addEventListener("click", () => openPolicy(b.dataset.openfsm, "fsm", null)));
+}
+
+async function renderRedCharts() {
+  if (!state.redMap || !$("#tab-red").classList.contains("active")) return;
+  const all = redRuns(state.redMap), shown = all.filter(e => e.metrics && state.redPlotted.has(e.id));
+  const curves = await Promise.all(shown.map(e => metricsCache[e.metrics] ??= api(`/api/metrics?path=${encodeURIComponent(e.metrics)}`)));
+  const name = e => shown.length > 1 ? `${ALG_LABEL(e.alg)} · ${prettyTime(e.run_id)}` : ALG_LABEL(e.alg);
+  const series = (key, smoothed) => shown.map((e, i) => ({ name: name(e), color: redColor(e), x: curves[i].env_step,
+    y: smoothed ? smooth(curves[i][key]) : curves[i][key] }));
+  // How often the heuristic red team beats each plotted FSM, for comparison
+  const refs = [], seen = new Set();
+  for (const e of shown) {
+    const s = fsmStudent(e);
+    if (!s || seen.has(s.id) || s.final?.win_rate == null) continue;
+    seen.add(s.id);
+    refs.push({ y: 1 - s.final.win_rate, label: `heuristic red vs ${seen.size > 1 || shown.length > 1 ? fsmLabel(e.opponent_fsm) : "this FSM"} ≈ ${pct(1 - s.final.win_rate)}` });
+  }
+  const empty = all.some(e => e.metrics) ? "Tick <b>Plot</b> on a run above." : "No training metrics for this map yet.";
+  lineChart($("#chart-red-winrate"), series("win_rate"), { xLabel: "env steps", yMin: 0, yMax: 1, yFmt: fmt.pct, empty, refs });
+  lineChart($("#chart-red-returns"), series("returns", true), { xLabel: "env steps", yFmt: fmt.num, empty });
 }
 
 // ---------------------------------------------------------------------------
@@ -837,9 +926,11 @@ function renderReplayList() {
       (the student's final solo episodes).</div>`;
     return;
   }
-  const runKey = r => `${r.map}|${r.alg}|${r.run}`;
+  // alg_dir separates red runs (red_<alg>) from blue experts of the same algorithm
+  const runKey = r => `${r.map}|${r.alg_dir ?? r.alg}|${r.run}`;
+  const isRed = r => r.team === "red_team";
   const runs = {};
-  for (const r of state.replays) (runs[runKey(r)] ??= { label: `${r.map} · ${ALG_LABEL(r.alg)} · ${prettyTime(r.run)}`, replays: [] }).replays.push(r);
+  for (const r of state.replays) (runs[runKey(r)] ??= { label: `${r.map} · ${isRed(r) ? "Red " : ""}${ALG_LABEL(r.alg)} · ${prettyTime(r.run)}`, replays: [] }).replays.push(r);
   if (!runs[pick.run]) pick.run = Object.keys(runs)[0];
   runSel.innerHTML = Object.entries(runs).map(([k, o]) => `<option value="${k}" ${k === pick.run ? "selected" : ""}>${o.label}</option>`).join("");
 
@@ -848,7 +939,11 @@ function renderReplayList() {
   const stuKey = r => r.folder === "eval" ? "expert" : `${r.folder}|${r.policy}`;
   for (const r of runs[pick.run].replays) {
     const sub = r.folder.split("/")[1];  // students/<method>_<time>[_label] -> that folder, if any
-    const label = r.folder === "eval" ? "None (expert plays)"
+    const label = r.folder === "eval" ? (isRed(r) ? `None (red ${ALG_LABEL(r.alg)} vs the blue FSM)` : "None (expert plays)")
+      // <run>/eval_vs_<enemy>: the expert against a loaded red team
+      : r.folder.startsWith("eval_vs_") ? (isRed(r)
+        ? `None (red ${ALG_LABEL(r.alg)} vs ${r.folder.slice("eval_vs_".length).replace("blue_", "blue ")})`
+        : `None (expert vs red ${r.folder.slice("eval_vs_".length).replace("red_", "trained-as-red ")})`)
       : `${r.policy} · ${sub ? prettyTime(sub.slice(r.policy.length + 1)) : "older, unversioned"}`;
     (players[stuKey(r)] ??= { label, replays: [] }).replays.push(r);
   }
@@ -887,6 +982,11 @@ async function loadReplay(path) {
   const kind = d.meta.student_kind;
   const disagree = d.frames.map((fr, i) => fr.act && fr.expert && fr.act.some((a, j) => a !== fr.expert[j] && fr.alive[j]) ? i : -1).filter(i => i >= 0);
   const isStudent = d.meta.policy !== "expert";
+  // A red team trained against the blue FSM: "won" and "return" are red's, and actions aren't recorded
+  const red = d.meta.team === "red_team";
+  // Who blue was: the FSM (red's training opponent) or a trained network ("blue_vdn")
+  const blueName = !red ? "learned" : d.meta.enemy && d.meta.enemy !== "fsm" ? d.meta.enemy.replace("blue_", "") : "FSM";
+  const winner = red ? (d.meta.won ? "Red won" : "Red lost") : (d.meta.won ? "Blue won" : "Blue lost");
   $("#replay-body").innerHTML = `
     <div class="replay-layout">
       <div class="card">
@@ -904,12 +1004,15 @@ async function loadReplay(path) {
         </div>
         ${isStudent && disagree.length ? `<div class="ticks" id="r-ticks">${disagree.map(i => `<span style="left:${i / Math.max(d.frames.length - 1, 1) * 100}%"></span>`).join("")}</div>
           <p class="note"><span class="mismatch">▍</span> steps where at least one unit's action differs from what the expert would have done.</p>` : ""}
-        <div class="keys"><span><i style="background:var(--blue-team)"></i>blue (learned)</span><span><i style="background:var(--red-team)"></i>red (heuristic)</span>
+        <div class="keys"><span><i style="background:var(--blue-team)"></i>blue (${blueName})</span><span><i style="background:var(--red-team)"></i>red (${red ? "learned" : d.meta.enemy && d.meta.enemy !== "heuristic" ? d.meta.enemy.replace("red_", "trained-as-red ") : "heuristic"})</span>
           <span>lines: attacks this step · click a unit to show its attack (solid) and sight (dashed) range</span></div>
       </div>
       <div class="card side">
-        <div class="banner ${d.meta.won ? "won" : "lost"}">${d.meta.won ? "Blue won" : "Blue lost"} · ${d.meta.steps - 1} steps · return ${d.meta.return}</div>
-        <p class="note" style="margin-top:0">${d.meta.policy === "expert" ? `Expert (${ALG_LABEL(d.meta.alg)}) playing.` :
+        <div class="banner ${d.meta.won ? "won" : "lost"}">${winner} · ${d.meta.steps - 1} steps · ${red ? "red's " : ""}return ${d.meta.return}</div>
+        <p class="note" style="margin-top:0">${red ? (blueName === "FSM"
+            ? `Red ${ALG_LABEL(d.meta.alg)} (learned) playing against the blue FSM. Actions aren't recorded for red runs; attacks are.`
+            : `Red ${ALG_LABEL(d.meta.alg)} (learned) playing against blue ${ALG_LABEL(blueName)}. Blue's actions are shown; red's attacks are.`) :
+          d.meta.policy === "expert" ? `Expert (${ALG_LABEL(d.meta.alg)}) playing.` :
           `Student <span class="pill m-${d.meta.policy}">${d.meta.policy}</span> playing alone; “expert” is what ${ALG_LABEL(d.meta.alg)} would have done.`}
           ${kind ? ` Click a ${kind === "fsm" ? "state" : "leaf"} to open it in the ${kind === "fsm" ? "FSM" : "tree"} view (ids refer to the model saved with this run).` : ""}</p>
         <h4>Blue units</h4><div class="units" id="r-blue"></div>
@@ -1143,9 +1246,12 @@ function renderUnits(i) {
     <span class="what">${html}</span></div>`;
   const tname = t => t < 0 ? "" : t < nA ? `B${t}` : `R${t - nA}`;
 
+  const nxt = d.frames[Math.min(i + 1, d.frames.length - 1)];
+  const attacks = k => nxt.target[k] >= 0 && i < d.frames.length - 1 ? ` · attacks <b>${tname(nxt.target[k])}</b>` : "";
   $("#r-blue").innerHTML = Array.from({ length: nA }, (_, k) => {
     if (!fr.alive[k]) return row(k, "dead");
-    if (!fr.act) return row(k, `${d.env.unit_type[k]} · end of episode`);
+    // No recorded actions: the last frame, or a red team's replay (shows attacks instead)
+    if (!fr.act) return row(k, i === d.frames.length - 1 ? `${d.env.unit_type[k]} · end of episode` : `${d.env.unit_type[k]}${attacks(k)}`);
     const act = names[fr.act[k]], exp = names[fr.expert?.[k]];
     const differs = fr.expert && fr.act[k] !== fr.expert[k];
     const st = fr.sstate ? ` · <span class="linkish" data-state="${fr.sstate[k]}">${kind === "fsm" ? "state" : "leaf"} ${fr.sstate[k]}</span>` : "";
@@ -1153,8 +1259,7 @@ function renderUnits(i) {
   }).join("");
   $("#r-red").innerHTML = Array.from({ length: d.env.num_enemies }, (_, j) => {
     const k = nA + j;
-    const nxt = d.frames[Math.min(i + 1, d.frames.length - 1)];
-    return row(k, fr.alive[k] ? `${d.env.unit_type[k]}${nxt.target[k] >= 0 && i < d.frames.length - 1 ? ` · attacks <b>${tname(nxt.target[k])}</b>` : ""}` : "dead");
+    return row(k, fr.alive[k] ? `${d.env.unit_type[k]}${attacks(k)}` : "dead");
   }).join("");
 
   document.querySelectorAll("#r-blue .unit, #r-red .unit").forEach(el => el.addEventListener("click", ev => {
@@ -1184,15 +1289,21 @@ document.addEventListener("keydown", ev => {
 // ---------------------------------------------------------------------------
 
 async function init() {
-  [state.experts, state.students, state.replays] = await Promise.all(
+  let runs;
+  [runs, state.students, state.replays] = await Promise.all(
     ["/api/experts", "/api/students", "/api/replays"].map(p => api(p).catch(() => [])));
+  // Blue experts (trained against the heuristic) and red runs (trained against a blue FSM)
+  state.experts = runs.filter(e => e.team !== "red_team");
+  state.red = runs.filter(e => e.team === "red_team");
   state.plotted = defaultPlotted();
+  state.redPlotted = defaultPlotted(state.red);
   renderBlue();
   renderDistill();
+  renderRed();
   renderReplayList();
   const tab = location.hash.slice(1);
-  showTab(["blue", "distill", "policy", "replay"].includes(tab) ? tab : "blue");
+  showTab(["blue", "distill", "policy", "red", "replay"].includes(tab) ? tab : "blue");
   let w = innerWidth;
-  addEventListener("resize", () => { if (Math.abs(innerWidth - w) > 40) { w = innerWidth; renderBlueCharts(); renderDistillCharts(); } });
+  addEventListener("resize", () => { if (Math.abs(innerWidth - w) > 40) { w = innerWidth; renderBlueCharts(); renderDistillCharts(); renderRedCharts(); } });
 }
 init();

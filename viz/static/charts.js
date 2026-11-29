@@ -92,6 +92,14 @@ function lineChart(container, series, opts = {}) {
   svgEl("line", { x1: m.l, x2: W - m.r, y1: H - m.b, y2: H - m.b }, axis);
   if (opts.xLabel) svgEl("text", { x: (m.l + W - m.r) / 2, y: H - 2, "text-anchor": "middle" }, axis).textContent = opts.xLabel;
 
+  // Reference lines: opts.refs = [{ y, label }], dashed and labelled at the left
+  for (const ref of opts.refs || []) {
+    if (ref.y == null || ref.y < yMin || ref.y > yMax) continue;
+    svgEl("line", { x1: m.l, x2: W - m.r, y1: py(ref.y), y2: py(ref.y),
+      style: "stroke:var(--text-3);stroke-width:1.5;stroke-dasharray:5 4" }, axis);
+    svgEl("text", { x: m.l + 6, y: py(ref.y) - 5, style: "fill:var(--text-2);font-size:11.5px" }, axis).textContent = ref.label;
+  }
+
   const lines = svgEl("g", {}, svg);
   const ends = [];
   for (const s of series) {

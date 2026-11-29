@@ -16,6 +16,7 @@
     <button role="tab" data-tab="blue" class="active">1 · Blue team</button>
     <button role="tab" data-tab="distill">2 · Distillation</button>
     <button role="tab" data-tab="policy">3 · FSM / Tree</button>
+    <button role="tab" data-tab="red">4 · Red team</button>
     <button role="tab" data-tab="replay">Replay</button>
   </nav>
 </header>
@@ -110,15 +111,36 @@
     <div id="policy-body"></div>
   </section>
 
+  <!-- Stage 4 -->
+  <section id="tab-red" class="tab">
+    <div class="intro">
+      <h2>Stage 4 — Train the red team against the FSM</h2>
+      <p>With <code>TRAIN_TEAM=red_team</code>, <code>simulation.py</code> swaps the roles: an FSM extracted in stage 2 plays the blue units,
+        and the red units learn (IQL, VDN or QMIX). The FSM runs as its Moore machine network inside the training loop, so it plays exactly
+        as it did in stage 2. Runs are saved to <code>src/output/&lt;map&gt;/red_&lt;alg&gt;/&lt;run&gt;/</code>. Win rates on this tab are <strong>red's</strong>.</p>
+    </div>
+    <div class="row-controls" id="red-maps"></div>
+    <div class="card"><h3>Red team runs</h3><div id="red-table"></div>
+      <p class="note">Training win rate is red's <strong>greedy test</strong> win rate, logged every <code>QL_TEST_INTERVAL</code> of training.
+        <strong>Evaluated</strong> is the final evaluation (<code>EPISODES</code> in <code>.sim_env</code>).</p></div>
+    <div class="card"><h3>Blue opponent (the FSM)</h3><div id="red-opponents"></div></div>
+    <div class="grid2">
+      <div class="card"><h3>Red win rate during training</h3><div id="chart-red-winrate" class="chart"></div>
+        <p class="note">Dashed line: roughly how often SMAX's built-in heuristic red team beats the same FSM (1 − the FSM's win rate in stage 2,
+          counting draws as red wins). A learned red team above it plays the FSM better than the heuristic does.</p></div>
+      <div class="card"><h3>Red episode return during training <span class="tag">smoothed</span></h3><div id="chart-red-returns" class="chart"></div></div>
+    </div>
+  </section>
+
   <!-- Replay -->
   <section id="tab-replay" class="tab">
     <div class="intro">
       <h2>Replay</h2>
-      <p>Episodes saved by <code>simulation.py</code> (the expert) and by <code>fsm_distillation.py</code> (students playing alone).
-        For tree and FSM students, each blue unit's active rule or state is shown and can be opened in the FSM / Tree view.</p>
+      <p>Episodes saved by <code>simulation.py</code> (a blue expert, or a red team against the blue FSM) and by <code>fsm_distillation.py</code>
+        (students playing alone). For tree and FSM students, each blue unit's active rule or state is shown and can be opened in the FSM / Tree view.</p>
     </div>
     <div class="row-controls">
-      <label>Blue Team Policy <select id="replay-run"></select></label>
+      <label>Run <select id="replay-run"></select></label>
       <label>Student Policy <select id="replay-student"></select></label>
       <label>Episode <select id="replay-select"></select></label>
     </div>

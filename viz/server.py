@@ -5,7 +5,7 @@ It only reads files; it never trains or runs SMAX. Start it from the repository 
     .venv/bin/python viz/server.py      # http://127.0.0.1:8050
 
 Where it looks (see src/run_dirs.py):
-    output/<map>/<alg>/<run_id>/    run.json, train/{weights.safetensors, metrics.csv},
+    output/<map>/<alg>/<run_id>/    (red team runs: output/<map>/red_<alg>/<run_id>/) run.json, train/{weights.safetensors, metrics.csv},
                                     eval/{summary.json, demos.npz, expert_ep*.json},
                                     students/<method>_<time>[_label]/{<method>_<alg>_<map>*, <method>_ep*.json}
                                     (older students sit directly in students/)
@@ -115,9 +115,24 @@ def metrics(path: Path) -> dict | None:
     return _metrics(str(path), path.stat().st_mtime) if path.exists() else None
 
 
+def fsm_ref(path: str | None) -> dict | None:
+    """The extracted FSM a red run trained against, from the _qbn.pt path in its run.json:
+    the student's id as /api/students gives it, plus the blue expert's map, algorithm and run."""
+    if not path:
+        return None
+    parts = Path(path).parts
+    if "output" not in parts:
+        return {"path": path}
+    relparts = parts[parts.index("output"):]  # output/<map>/<alg>/<run>/students/[<student>/]<file>
+    folder, stem = "/".join(relparts[:-1]), relparts[-1].removesuffix("_qbn.pt")
+    return {"path": path, "id": f"{folder}/{stem}", "map": relparts[1], "alg": relparts[2],
+            "run_id": relparts[3], "student_id": relparts[5] if len(relparts) > 6 else None}
+
+
 def expert_entries() -> list[dict]:
-    """One entry per trained expert: each run folder, plus legacy results/models weights that
-    haven't been imported into a run."""
+    """One entry per trained run: each run folder (team "blue_team" for experts trained against the
+    heuristic, "red_team" for red trained against a blue FSM), plus legacy results/models weights
+    that haven't been imported into a run."""
     out, imported = [], set()
     for run in runs():
         info = read_json(run / "run.json")
@@ -126,13 +141,20 @@ def expert_entries() -> list[dict]:
         if not weights.exists() and not csv_path.exists():
             continue  # e.g. a folder holding only student replays
         summary = read_json(run / "eval" / "summary.json")
+        red = info.get("team") == "red_team" or run.parent.name.startswith("red_")
         out.append({
-            "id": rel(run), "alg": run.parent.name, "map": run.parent.parent.name, "run_id": run.name,
+            "id": rel(run), "alg": info.get("alg") or run.parent.name.removeprefix("red_"),
+            "team": "red_team" if red else "blue_team",
+            "map": run.parent.parent.name, "run_id": run.name,
             "label": info.get("label") or ("imported" if info.get("imported_from") else ""),
             "status": info.get("status", "trained" if weights.exists() else "unknown"),
+            "started": info.get("started"), "finished": info.get("finished"),
             "metrics": rel(csv_path) if csv_path.exists() else None,
             "demos": rel(run / "eval" / "demos.npz") if (run / "eval" / "demos.npz").exists() else None,
             "eval_win_rate": summary.get("win_rate"), "eval_episodes": summary.get("episodes"),
+            "eval_mean_return": summary.get("mean_return"),
+            "eval_mean_length": summary.get("mean_episode_length"),
+            "opponent_fsm": fsm_ref(info.get("blue_fsm") or summary.get("blue_fsm")) if red else None,
             "config": info.get("config"),
         })
     for weights in sorted(LEGACY_EXPERT_DIR.glob("*.safetensors")) if LEGACY_EXPERT_DIR.exists() else []:
@@ -142,7 +164,7 @@ def expert_entries() -> list[dict]:
         csv_path = weights.with_name(f"{weights.stem}_metrics.csv")
         demos = LEGACY_DEMOS_DIR / f"{weights.stem}_demos.npz"
         out.append({
-            "id": rel(weights), "alg": alg, "map": map_name, "run_id": "results/models", "label": "legacy",
+            "id": rel(weights), "alg": alg, "team": "blue_team", "map": map_name, "run_id": "results/models", "label": "legacy",
             "status": "trained", "metrics": rel(csv_path) if csv_path.exists() else None,
             "demos": rel(demos) if demos.exists() else None, "eval_win_rate": None, "eval_episodes": None,
         })
@@ -311,7 +333,8 @@ def replays():
         if meta is None:
             continue
         parts = path.relative_to(OUTPUT_DIR).parts
-        out.append({**meta, "path": rel(path), "run": parts[2], "folder": "/".join(parts[3:-1])})
+        out.append({"team": "blue_team", **meta, "path": rel(path), "alg_dir": parts[1], "run": parts[2],
+                    "folder": "/".join(parts[3:-1])})
     return sorted(out, key=lambda r: (r["run"], r["folder"], -r.get("episode", 0)), reverse=True)
 
 

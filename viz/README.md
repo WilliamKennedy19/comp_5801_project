@@ -10,9 +10,10 @@ cd rl_fsm
 
 | Tab | Shows | Reads |
 |---|---|---|
-| **1 · Blue team** | Each trained expert (one row per run), win-rate and return curves (tick **Plot** to compare runs), and the demonstrations: size, expert win rate, which actions the expert chose | `output/<map>/<alg>/<run>/train/metrics.csv`, `run.json`, `eval/summary.json`, `eval/demos.npz`; older `blue_team_policy/results/` |
+| **1 · Blue team** | Each trained blue expert (red-team runs are in tab 4) (one row per run), win-rate and return curves (tick **Plot** to compare runs), and the demonstrations: size, expert win rate, which actions the expert chose | `output/<map>/<alg>/<run>/train/metrics.csv`, `run.json`, `eval/summary.json`, `eval/demos.npz`; older `blue_team_policy/results/` |
 | **2 · Distillation** | Every student (bc / dagger / tree / qbn), filterable by **Expert**: agreement with the expert, illegal-action rate, win rate playing alone, size; BC agreement per epoch; DAgger win rate per round | `<run>/students/<method>_<time>[_<label>]/<method>_<alg>_<map>_metrics.json`, `_fsm.json` |
 | **3 · FSM / Tree** | Pick an **Expert**, then any **Student** distilled from it (grouped as FSM / tree / networks, labelled with time, label, size, agreement and win rate). FSM students show the **QBN state machine** (click a state for its actions and transitions); tree students show the **decision tree** (collapsible rules). The student's folder and key settings are shown above it | `qbn_*_fsm.json`, `tree_*.pkl` |
+| **4 · Red team** | Red teams trained against a blue FSM (`TRAIN_TEAM=red_team`): one row per run with red's win rates, the FSM it played (its size, agreement and win rate against the heuristic, with a button to open it in tab 3), and red's win-rate and return curves. A dashed line marks how often the heuristic red team beats that FSM, for comparison | `output/<map>/red_<alg>/<run>/run.json`, `train/metrics.csv`, `eval/summary.json` |
 | **Replay** | Saved episodes on the map: play / step / scrub, health bars, attacks, unit ranges. For students, each unit's action vs the expert's, and its FSM state or tree leaf (click to open it in tab 3) | `output/<map>/<alg>/<run>/{eval,students}/*.json` |
 
 ## Downloading a replay as a video
