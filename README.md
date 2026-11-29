@@ -59,13 +59,13 @@ Settings come from env files read by pydantic-settings, not from command-line fl
 
 | File | Used by | Key settings |
 |---|---|---|
-| `src/simulation/simulation_config/.sim_env` | `simulation.py` | `MAP_NAME` (e.g. `3m`, `5m_vs_6m`), `TRAIN`, `EVALUATE`, `RUN_LABEL`, `RUN_ID`, `EPISODES`, `REPLAY_EPISODES`, `SEED` |
-| `src/teams/teams_config/.ally_env` | `simulation.py` | Blue team's `ALG`: `ippo`, `iql`, `vdn`, `qmix`, `pqn_vdn`, `transf_qmix` or `shaq` |
-| `src/teams/teams_config/.enemy_env` | `simulation.py` | Red team's `ALG`: `heuristic` (SMAX's built-in AI) or a trained algorithm; `RUN_ID` picks which run's weights |
+| `src/simulation/simulation_config/.sim_env` | `simulation.py` | `MAP_NAME` (e.g. `3m`, `5m_vs_6m`), `TRAIN`, `EVALUATE`, `TRAIN_TEAM` (`blue_team` / `red_team`), `RUN_LABEL`, `RUN_ID`, `EPISODES`, `REPLAY_EPISODES`, `SEED` |
+| `src/teams/teams_config/.blue_env` | `simulation.py` | Blue team's `ALG`: `ippo`, `iql`, `vdn`, `qmix`, `pqn_vdn`, `transf_qmix` or `shaq`; or `fsm` with `FSM_PATH` (section 3.1) |
+| `src/teams/teams_config/.red_env` | `simulation.py` | Red team's `ALG`: `heuristic` (SMAX's built-in AI) or a trained algorithm; `RUN_ID` picks which run's weights. With `TRAIN_TEAM=red_team`, the algorithm red learns |
 | `src/policy/policy_config/envs/.<alg>_env` | `simulation.py` | Hyperparameters of each algorithm (`TOTAL_TIMESTEPS`, then prefixed settings: `QL_` for IQL/VDN/QMIX, `PQN_`, `TQMIX_`, `SHAQ_`; IPPO's are unprefixed) |
 | `src/config/fsm_distill/.fsm_env` | `fsm_distillation.py` | `METHOD` (`bc`, `dagger`, `tree`, `qbn`), `STUDENT_LABEL`, and each method's settings |
 
-Distillation uses the same expert as `simulation.py`: the blue team's `ALG` from `.ally_env`, on `MAP_NAME` from `.sim_env`, from the run `RUN_ID` (else the newest run with weights). Setting `ALG` / `MAP_NAME` in `.fsm_env` distils a different expert instead. Its DAgger games are always against the heuristic red team, whatever `.enemy_env` says.
+Distillation uses the same expert as `simulation.py`: the blue team's `ALG` from `.blue_env`, on `MAP_NAME` from `.sim_env`, from the run `RUN_ID` (else the newest run with weights). Setting `ALG` / `MAP_NAME` in `.fsm_env` distils a different expert instead. Its DAgger games are always against the heuristic red team, whatever `.red_env` says.
 
 Environment options (`ENV_KWARGS`: `see_enemy_actions`, `walls_cause_death`, `attack_mode`) are nested, so they can't be set in an env file. Edit them in `src/simulation/simulation_config/simulation_config.py`. Changing them changes the observation size, so existing weights will no longer load.
 
@@ -97,13 +97,31 @@ With `EVALUATE=True` it then plays `EPISODES` greedy episodes with the new weigh
 
 Re-evaluating a run overwrites its `eval/`. Use 200+ episodes when the demos are for distillation (`qbn` especially benefits from thousands).
 
-**Playing against a trained or FSM enemy.** Set `ALG` in `.enemy_env` to a trained algorithm (and optionally its `RUN_ID`) and `TRAIN=False`. Both teams then act on the two-team SMAX env, and results go to `<run>/eval_vs_<enemy ALG>/`. Training is only supported against the heuristic. Either team can also be an extracted FSM (`ALG=fsm`, with `OBS_ALG` set to the expert's algorithm), but the FSM object has to be passed in code: `Simulation(ally_fsm=...)` or `Simulation(enemy_fsm=...)`.
+**Playing against a trained or FSM enemy.** Set `ALG` in `.red_env` to a trained algorithm (and optionally its `RUN_ID`) and `TRAIN=False`. Both teams then act on the two-team SMAX env, and results go to `<run>/eval_vs_<enemy ALG>/`. Training blue is only supported against the heuristic (see 3.1 for training red). Either team can also be an extracted FSM (`ALG=fsm`, with `OBS_ALG` set to the expert's algorithm), but the FSM object has to be passed in code: `Simulation(ally_fsm=...)` or `Simulation(enemy_fsm=...)`.
 
 Tips:
 - `XLA_PYTHON_CLIENT_PREALLOCATE=false` stops JAX reserving 75% of GPU memory up front, which often fails under WSL.
 - If the GPU runs out of memory, lower `QL_BUFFER_SIZE` (or the equivalent for your algorithm); see PARAMETERS.md section 10.
 - For `pqn_vdn`, `transf_qmix` and `shaq`, the network-size settings must match the ones the weights were trained with. IPPO, IQL, VDN and QMIX read their sizes from the weights.
 - Try a new setup on an easy map first (`MAP_NAME=3m`, ~2M timesteps) to confirm `win_rate` rises before spending hours on `5m_vs_6m`.
+
+### 3.1 Training red against an extracted FSM
+
+With `TRAIN_TEAM=red_team` in `.sim_env`, the roles swap: blue is played by an FSM extracted with `METHOD=qbn`, and red learns. The current configs are set up this way:
+
+| File | Setting |
+|---|---|
+| `.sim_env` | `TRAIN_TEAM=red_team`, `MAP_NAME=3m`, `RUN_LABEL=vs_fsm_qbn-1-2` |
+| `.blue_env` | `ALG=fsm`, `FSM_PATH=output/3m/vdn/20261119-202654_baseline/students/qbn_20261120-201853_qbn-1-2` (the qbn-1-2 FSM from the VDN expert on 3m) |
+| `.red_env` | `ALG=vdn`, with its hyperparameters in `policy_config/envs/.vdn_env` |
+
+Then run `python src/simulation/simulation.py` as usual.
+
+- **How it works.** [src/simulation/fsm_ally_env.py](src/simulation/fsm_ally_env.py) ports the FSM's Moore machine network to JAX and runs it for blue inside `FSMAllySMAX`, an environment whose agents are the red units. JaxMARL's trainers then learn red exactly as they learn blue against the heuristic. The extracted table is only a cache of the MMN, so this is the same machine; on 1,549 demo steps the JAX port chose the same state and action as the PyTorch MMN every time.
+- **Requirements.** The FSM must be an MMN FSM (`QBN_MMN=True`) extracted on the same map. Red can learn with `iql`, `vdn` or `qmix`.
+- **Blue stays SMAX's ally side.** SMAX does not mirror movement for its second team, so an FSM trained as the allies would walk the wrong way as red.
+- **Runs go to `src/output/<MAP>/red_<ALG>/`**, separate from blue experts, so distillation never mistakes a red run for one. `win_rate`, returns, `eval/summary.json` and `eval/demos.npz` are all red's. Replays record positions, health and attacks, but not actions, since the viewer labels actions as blue's.
+- **Distillation** can't take its expert from `.blue_env` while it says `ALG=fsm`. Set `ALG` and `MAP_NAME` in `.fsm_env`, or switch back to `TRAIN_TEAM=blue_team`.
 
 ---
 
@@ -174,7 +192,7 @@ rl_fsm/
 ├── requirements.txt, pyproject.toml  dependencies
 ├── src/
 │   ├── simulation/                   train + evaluate (Simulation, Trainer); .sim_env
-│   ├── teams/                        Ally / Enemy: which side, which policy; .ally_env, .enemy_env
+│   ├── teams/                        Ally / Enemy: which side, which policy; .blue_env, .red_env
 │   ├── policy/                       policy wrappers for each algorithm and for FSMs; per-algorithm envs/
 │   ├── fsm_distillation/             bc / dagger / tree / qbn students (fsm_distillation.py, tree_policy.py,
 │   │                                 qbn_fsm.py, mmn.py) and their README

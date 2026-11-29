@@ -189,7 +189,7 @@ Student alone: win_rate 0.700 over 20 episodes
 
 | Setting | Current | Default | Meaning |
 |---|---|---|---|
-| `ALG` / `MAP_NAME` | unset | unset | Expert to clone. Unset uses `ALG` from `.ally_env` and `MAP_NAME` from `.sim_env`. |
+| `ALG` / `MAP_NAME` | unset | unset | Expert to clone. Unset uses `ALG` from `.blue_env` and `MAP_NAME` from `.sim_env`. |
 | `DEMOS_PATH` | unset | unset | Explicit demos file; overrides `ALG`/`MAP_NAME`. |
 | `BC_HIDDEN_SIZES` | [128, 128] | [64, 64] | Student hidden layers. Bigger fits the expert more closely but is harder to turn into an FSM. |
 | `BC_EPOCHS` | 300 | 100 | Passes over the demos in the initial BC phase. |
@@ -255,6 +255,8 @@ The fitted tree itself is saved as `tree_<ALG>_<MAP>.pkl`. Positions are relativ
 ---
 
 ## 8. FSM from the expert's memory (`METHOD=qbn`)
+
+For a full walkthrough of the implementation (QBN architecture, losses, the MMN, minimisation, output files and results), see [QBN_README.md](QBN_README.md).
 
 `qbn_fsm.py`, following Koul, Greydanus & Fern (2019), *Learning Finite State Representations of Recurrent Policy Networks*. The VDN expert's memory is a 512-number GRU state, so it has effectively infinitely many states. This method compresses that memory into a finite set of states.
 
