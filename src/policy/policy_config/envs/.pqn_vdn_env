@@ -1,0 +1,42 @@
+# ---------------------------------------------------------------------------
+# PQN-VDN (ALG=pqn_vdn). Defaults from JaxMARL/baselines/QLearning/config/alg/pqn_vdn_rnn_smax.yaml
+# No replay buffer or target network: learns from many parallel envs like PPO, with Q(lambda) targets.
+# ---------------------------------------------------------------------------
+
+# Parallel environments and rollout length. NUM_ENVS must be divisible by NUM_MINIBATCHES.
+PQN_NUM_ENVS=128
+PQN_NUM_STEPS=128
+
+# Past rollout steps kept to warm up the RNN hidden state when learning.
+PQN_MEMORY_WINDOW=4
+
+# Q-network: hidden size, dense layers before the GRU, and normalisation.
+PQN_HIDDEN_SIZE=512
+PQN_NUM_LAYERS=2
+PQN_NORM_INPUT=True
+# layer_norm | batch_norm | none
+PQN_NORM_TYPE=batch_norm
+
+# Epsilon-greedy exploration (decays over the first EPS_DECAY fraction of updates).
+PQN_EPS_START=1.0
+PQN_EPS_FINISH=0.01
+PQN_EPS_DECAY=0.1
+
+# Optimisation: RAdam learning rate, linear decay, epochs and minibatches per update.
+PQN_LR=0.00025
+PQN_LR_LINEAR_DECAY=True
+PQN_NUM_EPOCHS=4
+PQN_NUM_MINIBATCHES=16
+PQN_MAX_GRAD_NORM=1
+
+# Q(lambda) mixing of n-step returns, like GAE_LAMBDA in IPPO.
+PQN_LAMBDA=0.85
+
+# Rewards are multiplied by this before learning.
+PQN_REW_SCALE=10
+
+# Greedy evaluation during training (same meaning as the QL_TEST_ settings).
+PQN_TEST_DURING_TRAINING=True
+PQN_TEST_INTERVAL=0.05
+PQN_TEST_NUM_STEPS=128
+PQN_TEST_NUM_ENVS=128

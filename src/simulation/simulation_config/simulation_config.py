@@ -1,0 +1,53 @@
+from pathlib import Path
+from typing import Any
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class SimulationConfiguration(BaseSettings):
+    """What the simulation itself needs: the environment, the run folder and the evaluation.
+
+    Field names match the keys in .sim_env exactly. Each team's own settings are in
+    teams/teams_config/, and the policies' hyperparameters in policy/policy_config/.
+    """
+
+    model_config = SettingsConfigDict(
+        # .sim_env next to this file, resolved relative to it rather than the working directory
+        env_file=Path(__file__).resolve().parent / ".sim_env",
+        case_sensitive=True,
+        extra="ignore",
+    )
+
+    # Environment
+    ENV_NAME: str = "HeuristicEnemySMAX"
+    MAP_NAME: str = "2s3z"
+    ENV_KWARGS: dict[str, Any] = Field(
+        default_factory=lambda: {
+            "see_enemy_actions": True,
+            "walls_cause_death": True,
+            "attack_mode": "closest",
+        }
+    )
+
+    # What a run does: train the ally's policy in a new run folder, and/or evaluate a run's
+    # policy (the one just trained, else RUN_ID, else the newest run with weights)
+    TRAIN: bool = True
+    EVALUATE: bool = True
+
+    # Output runs: output/<MAP_NAME>/<ALG>/<run_id>/{run.json,train,eval,students} (see run_dirs.py)
+    # Optional label appended to a new run's id, e.g. "hidden128"
+    RUN_LABEL: str = ""
+    # The run to evaluate or distil; unset = the newest run with trained weights
+    RUN_ID: str | None = None
+
+    # Evaluation
+    GREEDY: bool = True
+    EPISODES: int = 50
+    # Save the episodes' demonstrations (<run>/eval/demos.npz)
+    SAVE_DEMOS: bool = True
+    # Save the first N episodes as replays for the visualizer (<run>/eval/expert_ep<i>.json); 0 = none
+    REPLAY_EPISODES: int = 5
+
+    # Base PRNG seed
+    SEED: int = 0

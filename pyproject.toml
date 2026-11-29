@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rl-fsm"
+version = "0.1.0"
+description = "COMP 5801 project: train a blue team in SMAX with multi-agent RL, then distil the policy into BC / DAgger students, decision trees and finite-state machines."
+readme = "README.md"
+authors = [{ name = "William Kennedy" }]
+requires-python = ">=3.12"
+
+# JaxMARL (the SMAX environment and the training baselines) is not listed here: it is a local
+# clone at ../JaxMARL, which a portable pyproject can't point to. Install it first, as in the README:
+#     pip install -e "../JaxMARL[algs]"
+dependencies = [
+    # JAX on GPU; on a CPU-only machine, install plain jax instead
+    "jax[cuda12]",
+    "numpy",
+    "safetensors",
+
+    # Config loading
+    "pydantic",
+    "pydantic-settings",
+
+    # Imitation learning (BC / DAgger students). imitation 1.0.1 only works with these versions;
+    # gymnasium 1.x breaks stable-baselines3 2.2's imports
+    "torch",
+    "gymnasium~=0.29.1",
+    "stable-baselines3~=2.2.1",
+    "imitation==1.0.1",
+
+    # Decision-tree student (METHOD=tree)
+    "scikit-learn",
+]
+
+[project.optional-dependencies]
+# Results viewer (viz/server.py)
+viz = ["fastapi", "uvicorn"]
+
+# The code runs as scripts that set up their own import paths (python src/...), so there is no
+# package to install; `pip install -e ".[viz]"` installs only the dependencies.
+[tool.setuptools]
+packages = []

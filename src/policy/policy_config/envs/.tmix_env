@@ -1,0 +1,60 @@
+# ---------------------------------------------------------------------------
+# TransfQMIX (ALG=transf_qmix). Defaults from JaxMARL/baselines/QLearning/config/alg/transf_qmix_smax.yaml
+# Agents and mixer are transformers over one feature row per unit.
+# ---------------------------------------------------------------------------
+
+TQMIX_NUM_ENVS=16
+TQMIX_NUM_STEPS=128
+
+# Gradient steps per update.
+TQMIX_N_MINI_UPDATES=4
+
+# Replay buffer (same meaning and memory cost as QL_BUFFER_SIZE; JaxMARL default is 3000).
+TQMIX_BUFFER_SIZE=1500
+TQMIX_BUFFER_BATCH_SIZE=32
+
+# Agent transformer: embedding size, layers, attention heads, feed-forward size, init scale.
+TQMIX_AGENT_HIDDEN_DIM=32
+TQMIX_AGENT_TRANSF_NUM_LAYERS=2
+TQMIX_AGENT_TRANSF_NUM_HEADS=8
+TQMIX_AGENT_TRANSF_DIM_FF=128
+TQMIX_AGENT_INIT_SCALE=1.0
+
+# Mixer transformer.
+TQMIX_MIXER_TRANSF_NUM_LAYERS=2
+TQMIX_MIXER_TRANSF_NUM_HEADS=8
+TQMIX_MIXER_TRANSF_DIM_FF=128
+TQMIX_MIXER_INIT_SCALE=1.0
+
+# Performer-style approximate attention. JaxMARL's default is True, but it needs
+# baselines/QLearning/utils on the import path; exact attention is cheap with ~11 units.
+TQMIX_USE_FAST_ATTENTION=False
+
+# Batch-normalise observation vectors, and apply ReLU to the embeddings.
+TQMIX_SCALE_INPUTS=True
+TQMIX_EMBEDDER_USE_RELU=True
+
+# Epsilon-greedy exploration, decayed linearly over EPSILON_ANNEAL_TIME env steps per env.
+TQMIX_EPSILON_START=1.0
+TQMIX_EPSILON_FINISH=0.05
+TQMIX_EPSILON_ANNEAL_TIME=100000
+
+# Optimisation. LR_DECAY_TYPE: exp | cos | linear.
+TQMIX_LR=0.005
+TQMIX_LR_DECAY_TYPE=exp
+TQMIX_LR_EXP_DECAY_RATE=0.00002
+TQMIX_LR_WARMUP=10
+TQMIX_EPS_ADAM=0.0000000001
+TQMIX_MAX_GRAD_NORM=1
+TQMIX_TARGET_UPDATE_INTERVAL=10
+
+# Use TD(lambda) targets instead of 1-step DQN targets.
+TQMIX_TD_LAMBDA_LOSS=False
+TQMIX_TD_LAMBDA=0.6
+
+# Greedy evaluation every TEST_INTERVAL env steps over NUM_TEST_EPISODES episodes.
+# TEST_INTERVAL must be at least NUM_STEPS * NUM_ENVS.
+TQMIX_NUM_TEST_EPISODES=32
+TQMIX_TEST_INTERVAL=100000
+
+TQMIX_REW_SCALE=10

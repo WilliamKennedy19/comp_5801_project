@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SMAX Pipeline Viewer</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <h1>SMAX Pipeline Viewer</h1>
+    <p class="sub">RL expert &rarr; distilled student &rarr; interpretable policy (tree / FSM)</p>
+  </div>
+  <nav class="tabs" role="tablist">
+    <button role="tab" data-tab="blue" class="active">1 · Blue team</button>
+    <button role="tab" data-tab="distill">2 · Distillation</button>
+    <button role="tab" data-tab="policy">3 · FSM / Tree</button>
+    <button role="tab" data-tab="replay">Replay</button>
+  </nav>
+</header>
+
+<main>
+  <!-- Stage 1 -->
+  <section id="tab-blue" class="tab active">
+    <div class="intro">
+      <h2>Stage 1 — Train the blue team (the expert)</h2>
+      <p><code>smax_sim.py</code> trains the blue (allied) units with a multi-agent RL algorithm against SMAX's built-in heuristic red team.
+        Each unit shares one recurrent (GRU) network. <code>run_policy.py</code> then plays the trained expert and saves its
+        <em>demonstrations</em> — what every alive unit observed and which action it chose at each step — for stage 2.</p>
+    </div>
+    <div class="row-controls" id="blue-maps"></div>
+    <div class="card"><h3>Trained experts</h3><div id="experts-table"></div>
+      <p class="note">Win rate is the last logged value. For IQL / VDN / QMIX it is a <strong>greedy test</strong> win rate;
+        for IPPO it is the <strong>training</strong> win rate with sampled actions, so it reads lower than a greedy evaluation.</p></div>
+    <div class="grid2">
+      <div class="card"><h3>Win rate during training</h3><div id="chart-winrate" class="chart"></div></div>
+      <div class="card"><h3>Episode return during training <span class="tag">smoothed</span></h3><div id="chart-returns" class="chart"></div></div>
+    </div>
+    <div class="card"><h3>Expert demonstrations</h3>
+      <p class="note">One row per alive blue unit per step. These are the training data for every student in stage 2.</p>
+      <div id="demos"></div></div>
+  </section>
+
+  <!-- Stage 2 -->
+  <section id="tab-distill" class="tab">
+    <div class="intro">
+      <h2>Stage 2 — Distil the expert</h2>
+      <p><code>fsm_distillation.py</code> copies the expert into something smaller and easier to read. <code>METHOD</code> selects how:</p>
+      <dl class="methods">
+        <div><dt><span class="pill m-bc">bc</span> Behaviour cloning</dt><dd>A small feed-forward network trained to predict the expert's action from the current observation, on the saved demos only.</dd></div>
+        <div><dt><span class="pill m-dagger">dagger</span> DAgger</dt><dd>BC, then rounds where the student plays, the expert labels the states it reaches, and the student retrains. Fixes BC's compounding errors.</dd></div>
+        <div><dt><span class="pill m-tree">tree</span> Decision tree</dt><dd>The DAgger loop with a decision tree as the student (VIPER-style). Readable if/then rules, but no memory.</dd></div>
+        <div><dt><span class="pill m-qbn">qbn</span> Finite-state machine</dt><dd>Quantises the expert's GRU memory into discrete states and its observations into symbols, then builds and minimises a Moore machine (Koul et al., 2019).</dd></div>
+      </dl>
+    </div>
+    <div class="row-controls"><label>Expert <select id="distill-expert"></select></label></div>
+    <div class="card"><h3>Students</h3><div id="students-table"></div>
+      <p class="note"><strong>Agreement</strong>: how often the student picks the expert's action on held-out expert episodes, choosing only among legal actions
+        (for the FSM, <em>closed-loop</em>: it tracks its own state from observations alone).
+        <strong>Win rate</strong>: the student playing SMAX alone. Agreement measures imitation; win rate measures whether the imitation works.</p></div>
+    <div class="grid2">
+      <div class="card"><h3>BC: agreement per epoch</h3><div id="chart-bc" class="chart"></div></div>
+      <div class="card"><h3>DAgger: student win rate per round</h3><div id="chart-dagger" class="chart"></div>
+        <p class="note">While β &gt; 0 some actions still come from the expert, so early rounds measure a mix.</p></div>
+    </div>
+
+  <div class="card" id="history-card"><h3>Training history</h3>
+    <div class="row-controls">
+      <label>Student <select id="hist-student"></select></label>
+      <label><input type="checkbox" id="hist-log"> log scale for losses</label>
+      <button class="btn" id="hist-refresh" title="Re-read the metrics files, e.g. to follow a run in progress">Refresh</button>
+      <span class="tag" id="hist-status" hidden></span>
+    </div>
+    <div class="chips" id="hist-chips"></div>
+    <div id="chart-history" class="chart"></div>
+    <p class="note">Every saved epoch or round of one student, phase after phase on one timeline (shaded bands).
+      Solid lines: accuracies and win rates (left axis). Dashed lines: losses (right axis). Click a metric to show or hide it.
+      The metrics file is rewritten after every epoch, so a run in progress can be followed with <b>Refresh</b>.
+      Students distilled before this was added only have their BC / DAgger rows.</p></div>
+
+  <div class="card" id="qbn-dagger-card"><h3>QBN DAgger: the FSM's network learning from its own games</h3>
+    <div class="row-controls"><label>Metric <select id="qd-metric"></select></label></div>
+    <div id="chart-qbn-dagger" class="chart"></div>
+    <p class="note" id="qd-note"></p></div>
+
+  <div class="card" id="discovery-card"><h3>FSM discovery: what the training episodes reveal</h3>
+    <div class="grid3">
+      <div><h4 class="chart-title">States</h4><div id="chart-disc-states" class="chart"></div></div>
+      <div><h4 class="chart-title">Observation symbols</h4><div id="chart-disc-symbols" class="chart"></div></div>
+      <div><h4 class="chart-title">Transitions</h4><div id="chart-disc-transitions" class="chart"></div></div>
+    </div>
+    <p class="note">Distinct counts after each additional training episode (before minimisation). A curve that flattens means the demos
+      cover the machine; one still climbing means more episodes would keep adding states, so expect table misses when it plays.
+      Only students distilled after this was added have a curve.</p></div>
+  </section>
+
+  <!-- Stage 3 -->
+  <section id="tab-policy" class="tab">
+    <div class="intro">
+      <h2>Interpretable policy</h2>
+      <p id="policy-intro">Pick a distilled model. The <strong>FSM</strong> view shows the QBN state machine (states, transitions, the action each state takes);
+        the <strong>Tree</strong> view shows the decision tree's rules. Pick the expert, then any student distilled from it
+        (each <code>fsm_distillation.py</code> run is its own student, named by method, time and <code>STUDENT_LABEL</code>).</p>
+    </div>
+    <div class="row-controls">
+      <label>Expert <select id="policy-expert"></select></label>
+      <label>Student <select id="policy-student"></select></label>
+    </div>
+    <div id="policy-body"></div>
+  </section>
+
+  <!-- Replay -->
+  <section id="tab-replay" class="tab">
+    <div class="intro">
+      <h2>Replay</h2>
+      <p>Episodes saved by <code>run_policy.py</code> (the expert) and by <code>fsm_distillation.py</code> (students playing alone).
+        For tree and FSM students, each blue unit's active rule or state is shown and can be opened in the FSM / Tree view.</p>
+    </div>
+    <div class="row-controls">
+      <label>Blue Team Policy <select id="replay-run"></select></label>
+      <label>Student Policy <select id="replay-student"></select></label>
+      <label>Episode <select id="replay-select"></select></label>
+    </div>
+    <div id="replay-body"></div>
+  </section>
+</main>
+
+<div id="tooltip" class="tooltip" hidden></div>
+<script src="/static/charts.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>

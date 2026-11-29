@@ -1,0 +1,17 @@
+# Ally team settings: which side it is and which policy controls it. The policy's own
+# parameters (hyperparameters, network sizes, training budget) are in ../policy/envs/, the
+# environment, map, seed and evaluation settings in ../.sim_env, and the enemy team's
+# settings in .enemy_env.
+
+# Which side of the battle this team plays.
+TEAM=blue_team
+
+# Policy that controls the team; selects its settings file in ../policy/envs/:
+#   ippo         independent PPO
+#   iql          independent Q-learning
+#   vdn          value decomposition: Q_tot = sum Q_i
+#   qmix         monotonic mixing network over Q_i
+#   pqn_vdn      VDN without replay buffer/target net
+#   transf_qmix  transformer agents + transformer mixer
+#   shaq         Shapley-value credit assignment
+ALG=vdn

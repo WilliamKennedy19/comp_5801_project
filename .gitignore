@@ -1,0 +1,44 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+*.egg-info/
+build/
+dist/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Tool caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# Editor / OS
+.vscode/
+*.DS_Store
+
+# Experiment logs
+wandb/
+logs/
+*.log
+
+# Training results and large binaries
+src/output/
+src/fsm_distillation/results/
+src/blue_team_policy/results
+*.pt
+*.pkl
+*.png
+*.jpg
+*.gif
+*.pdf
+*.csv
+*.npz
+*.safetensors
+
+# Local secrets
+.env

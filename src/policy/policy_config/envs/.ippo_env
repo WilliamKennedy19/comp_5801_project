@@ -1,0 +1,63 @@
+# ---------------------------------------------------------------------------
+# IPPO
+# Defaults from JaxMARL/baselines/IPPO/config/ippo_rnn_smax.yaml
+# Keys are unprefixed (the other algorithms use QL_, PQN_, TQMIX_ and SHAQ_). The total number
+# of env steps (TOTAL_TIMESTEPS) and the base SEED are set outside this file.
+# ---------------------------------------------------------------------------
+
+# Number of parallel environments (battles) run with jax.vmap.
+NUM_ENVS=256
+
+# Env steps collected per environment before each PPO update (rollout length).
+NUM_STEPS=1024
+
+# ---------------------------------------------------------------------------
+# PPO optimisation
+# ---------------------------------------------------------------------------
+
+# Adam learning rate (starting value if ANNEAL_LR is True).
+LR=0.008
+
+# Linearly decay LR to 0 over NUM_UPDATES.
+ANNEAL_LR=True
+
+# Passes over each rollout batch per update.
+UPDATE_EPOCHS=4
+
+# Minibatches each rollout is split into per epoch. Must divide NUM_ACTORS * NUM_STEPS.
+NUM_MINIBATCHES=4
+
+# PPO clipping range for the policy ratio (how far the policy can move per update).
+CLIP_EPS=0.1
+
+# If True, CLIP_EPS is divided by the number of agents.
+# (Key name in the code is SCALE_CLIP_EPS, not SCALED_CLIP_EPS.)
+SCALE_CLIP_EPS=False
+
+# Discount factor for future rewards.
+GAMMA=0.99
+
+# GAE lambda: bias/variance trade-off for advantage estimates.
+GAE_LAMBDA=0.95
+
+# Entropy bonus weight: higher encourages exploration.
+ENT_COEF=0.05
+
+# Value-function loss weight in the total loss.
+VF_COEF=0.75
+
+# Global gradient-norm clipping threshold.
+MAX_GRAD_NORM=0.25
+
+# ---------------------------------------------------------------------------
+# Network (ActorCriticRNN)
+# ---------------------------------------------------------------------------
+
+# GRU hidden-state size (also the size of the embedding layer feeding the GRU).
+GRU_HIDDEN_DIM=512
+
+# Width of the hidden layers in the actor and critic heads.
+FC_DIM_SIZE=128
+
+# In the yaml but not read by ippo_rnn_smax.py (the network hard-codes relu).
+ACTIVATION=relu

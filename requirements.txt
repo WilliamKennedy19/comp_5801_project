@@ -1,0 +1,31 @@
+# Python 3.12. Install from this folder (comp_5801_project/):
+#     pip install -r requirements.txt
+# For CPU only, replace jax[cuda12] with jax.
+
+# JAX (GPU)
+jax[cuda12]
+
+# Vendored JaxMARL (SMAX env + training baselines). Needed by smax_sim.py, run_policy.py and
+# fsm_distillation.py with METHOD=dagger. [algs] adds optax, distrax, flashbax, wandb,
+# hydra-core, omegaconf, imageio. The path is relative to this folder.
+-e ../JaxMARL[algs]
+
+# Config loading
+pydantic
+pydantic-settings
+
+# Imitation learning (BC / DAgger student)
+# imitation 1.0.1 only works with these versions; newer gymnasium (1.x) breaks
+# stable-baselines3 2.2's imports
+torch
+gymnasium~=0.29.1
+stable-baselines3~=2.2.1
+imitation==1.0.1
+
+# Decision-tree student (METHOD=tree)
+scikit-learn
+
+# Visualizer (viz/server.py)
+fastapi
+uvicorn
+

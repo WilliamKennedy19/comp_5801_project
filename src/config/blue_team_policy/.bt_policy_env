@@ -1,0 +1,364 @@
+# IPPO-RNN on SMAX: config keys used by JaxMARL/baselines/IPPO/ippo_rnn_smax.py
+# Values left blank previously are filled with the defaults from
+# JaxMARL/baselines/IPPO/config/ippo_rnn_smax.yaml.
+
+# ---------------------------------------------------------------------------
+# Algorithm
+# ---------------------------------------------------------------------------
+
+# Algorithm that trains the blue team:
+#   ippo         independent PPO                         (unprefixed settings below)
+#   iql          independent Q-learning                  (QL_ settings)
+#   vdn          value decomposition: Q_tot = sum Q_i    (QL_ settings)
+#   qmix         monotonic mixing network over Q_i       (QL_ settings, incl. QL_MIXER_*)
+#   pqn_vdn      VDN without replay buffer/target net    (PQN_ settings)
+#   transf_qmix  transformer agents + transformer mixer  (TQMIX_ settings)
+#   shaq         Shapley-value credit assignment         (SHAQ_ settings)
+# TOTAL_TIMESTEPS, GAMMA, SEED, NUM_SEEDS and the environment settings are shared.
+ALG=vdn
+
+# ---------------------------------------------------------------------------
+# Environment
+# ---------------------------------------------------------------------------
+
+# Environment class. Allies (blue) are learned; enemies (red) use the built-in heuristic.
+ENV_NAME=HeuristicEnemySMAX
+
+# SMAX scenario passed to map_name_to_scenario (e.g. 3m, 2s3z, 5m_vs_6m, 3s5z).
+MAP_NAME=5m_vs_6m
+
+# ---------------------------------------------------------------------------
+# Output runs: output/<MAP_NAME>/<ALG>/<run_id>/{run.json, train/, eval/, students/}
+# ---------------------------------------------------------------------------
+
+# smax_sim.py: optional label added to the new run's id (<YYYYMMDD-HHMMSS>_<label>)
+RUN_LABEL=baseline
+
+# run_policy.py and distillation: which run to use, e.g. 20261112-214029_hidden128.
+# Leave unset to use the newest run that has trained weights.
+# RUN_ID=
+
+# run_policy.py: episodes to play (all are saved as demos; ~200 is plenty for BC / QBN)
+EPISODES=300
+
+# run_policy.py: the first N episodes are also saved as replays for the visualizer (0 = none)
+REPLAY_EPISODES=5
+
+# ENV_KWARGS (nested in the yaml, so not expressible directly in .env) are passed
+# to HeuristicEnemySMAX(...). Defaults:
+#   see_enemy_actions=True   observations include enemies' last actions
+#   walls_cause_death=True   units that walk into the map edge die
+#   attack_mode=closest      heuristic enemy targets the closest ally ("closest" | "random")
+
+# ---------------------------------------------------------------------------
+# Rollout / batch size
+# ---------------------------------------------------------------------------
+
+# Number of parallel environments (battles) run with jax.vmap.
+NUM_ENVS=256
+
+# Env steps collected per environment before each PPO update (rollout length).
+NUM_STEPS=1024
+
+# Total env steps over the whole run (across all envs).
+TOTAL_TIMESTEPS=3000000
+
+# ---------------------------------------------------------------------------
+# Derived: computed and OVERWRITTEN inside make_train; values set here are ignored
+# ---------------------------------------------------------------------------
+
+# Agent-environment pairs per batch = num_allies * NUM_ENVS.
+NUM_ACTORS= 5 * NUM_ENVS
+
+# Number of PPO updates = TOTAL_TIMESTEPS // NUM_STEPS // NUM_ENVS.
+NUM_UPDATES=TOTAL_TIMESTEPS / (NUM_ENVS * NUM_STEPS)
+
+# Samples per minibatch = NUM_ACTORS * NUM_STEPS // NUM_MINIBATCHES (not settable either).
+# MINIBATCH_SIZE=
+
+# ---------------------------------------------------------------------------
+# PPO optimisation
+# ---------------------------------------------------------------------------
+
+# Adam learning rate (starting value if ANNEAL_LR is True).
+LR=0.008
+
+# Linearly decay LR to 0 over NUM_UPDATES.
+ANNEAL_LR=True
+
+# Passes over each rollout batch per update.
+UPDATE_EPOCHS=4
+
+# Minibatches each rollout is split into per epoch. Must divide NUM_ACTORS * NUM_STEPS.
+NUM_MINIBATCHES=4
+
+# PPO clipping range for the policy ratio (how far the policy can move per update).
+CLIP_EPS=0.1
+
+# If True, CLIP_EPS is divided by the number of agents.
+# (Key name in the code is SCALE_CLIP_EPS, not SCALED_CLIP_EPS.)
+SCALE_CLIP_EPS=False
+
+# Discount factor for future rewards.
+GAMMA=0.99
+
+# GAE lambda: bias/variance trade-off for advantage estimates.
+GAE_LAMBDA=0.95
+
+# Entropy bonus weight: higher encourages exploration.
+ENT_COEF=0.05
+
+# Value-function loss weight in the total loss.
+VF_COEF=0.75
+
+# Global gradient-norm clipping threshold.
+MAX_GRAD_NORM=0.25
+
+# ---------------------------------------------------------------------------
+# Network (ActorCriticRNN)
+# ---------------------------------------------------------------------------
+
+# GRU hidden-state size (also the size of the embedding layer feeding the GRU).
+GRU_HIDDEN_DIM=512
+
+# Width of the hidden layers in the actor and critic heads.
+FC_DIM_SIZE=128
+
+# In the yaml but not read by ippo_rnn_smax.py (the network hard-codes relu).
+ACTIVATION=relu
+
+# ---------------------------------------------------------------------------
+# Seeds
+# ---------------------------------------------------------------------------
+
+# Base PRNG seed.
+SEED=0
+
+# Independent training runs, vmapped in parallel from SEED.
+NUM_SEEDS=1
+
+# ---------------------------------------------------------------------------
+# IQL / VDN / QMIX (ALG=iql|vdn|qmix).
+# Defaults from JaxMARL/baselines/QLearning/config/alg/ql_rnn_smax.yaml
+# ---------------------------------------------------------------------------
+
+# Parallel environments. These learn off-policy from a replay buffer, so need far fewer than IPPO.
+QL_NUM_ENVS=16
+
+# Env steps per environment collected before each update.
+QL_NUM_STEPS=64
+
+# Replay buffer capacity in rollouts of QL_NUM_STEPS steps (BUFFER_SIZE // NUM_ENVS per env),
+# and rollouts sampled per gradient step. This is the main GPU memory cost: on 5m_vs_6m it is
+# roughly 0.7 GiB per 1000. The JaxMARL default of 5000 (~3.6 GiB) doesn't fit on a 6 GB GPU.
+QL_BUFFER_SIZE=2500
+QL_BUFFER_BATCH_SIZE=32
+
+# GRU hidden size of each agent's Q-network.
+QL_HIDDEN_SIZE=512
+
+# QMIX only: mixing network embedding size, hypernetwork hidden size, and initial weight scale.
+QL_MIXER_EMBEDDING_DIM=32
+QL_MIXER_HYPERNET_HIDDEN_DIM=64
+QL_MIXER_INIT_SCALE=0.1
+
+# Epsilon-greedy exploration: probability of a random action decays from START to FINISH
+# over the first EPS_DECAY fraction of updates.
+QL_EPS_START=1.0
+QL_EPS_FINISH=0.05
+QL_EPS_DECAY=0.3
+
+# Adam learning rate (much lower than IPPO), and whether to decay it linearly.
+QL_LR=0.0003
+QL_LR_LINEAR_DECAY=True
+
+# Gradient steps per update.
+QL_NUM_EPOCHS=8
+
+# Global gradient-norm clipping threshold.
+QL_MAX_GRAD_NORM=10
+
+# Target network: updated every TARGET_UPDATE_INTERVAL updates; TAU=1 copies it fully.
+QL_TARGET_UPDATE_INTERVAL=1
+QL_TAU=0.005
+
+# Env steps collected before learning starts (fills the buffer first).
+QL_LEARNING_STARTS=50000
+
+# Rewards are multiplied by this before learning.
+QL_REW_SCALE=2
+
+# Greedy evaluation during training: every TEST_INTERVAL fraction of updates,
+# over TEST_NUM_ENVS episodes of up to TEST_NUM_STEPS steps. (JaxMARL default is 512 envs;
+# lowered to save GPU memory.) TEST_INTERVAL * number of updates must be at least 1.
+QL_TEST_DURING_TRAINING=True
+QL_TEST_INTERVAL=0.03
+QL_TEST_NUM_STEPS=256
+QL_TEST_NUM_ENVS=256
+
+# ---------------------------------------------------------------------------
+# PQN-VDN (ALG=pqn_vdn). Defaults from JaxMARL/baselines/QLearning/config/alg/pqn_vdn_rnn_smax.yaml
+# No replay buffer or target network: learns from many parallel envs like PPO, with Q(lambda) targets.
+# ---------------------------------------------------------------------------
+
+# Parallel environments and rollout length. NUM_ENVS must be divisible by NUM_MINIBATCHES.
+PQN_NUM_ENVS=128
+PQN_NUM_STEPS=128
+
+# Past rollout steps kept to warm up the RNN hidden state when learning.
+PQN_MEMORY_WINDOW=4
+
+# Q-network: hidden size, dense layers before the GRU, and normalisation.
+PQN_HIDDEN_SIZE=512
+PQN_NUM_LAYERS=2
+PQN_NORM_INPUT=True
+# layer_norm | batch_norm | none
+PQN_NORM_TYPE=batch_norm
+
+# Epsilon-greedy exploration (decays over the first EPS_DECAY fraction of updates).
+PQN_EPS_START=1.0
+PQN_EPS_FINISH=0.01
+PQN_EPS_DECAY=0.1
+
+# Optimisation: RAdam learning rate, linear decay, epochs and minibatches per update.
+PQN_LR=0.00025
+PQN_LR_LINEAR_DECAY=True
+PQN_NUM_EPOCHS=4
+PQN_NUM_MINIBATCHES=16
+PQN_MAX_GRAD_NORM=1
+
+# Q(lambda) mixing of n-step returns, like GAE_LAMBDA in IPPO.
+PQN_LAMBDA=0.85
+
+# Rewards are multiplied by this before learning.
+PQN_REW_SCALE=10
+
+# Greedy evaluation during training (same meaning as the QL_TEST_ settings).
+PQN_TEST_DURING_TRAINING=True
+PQN_TEST_INTERVAL=0.05
+PQN_TEST_NUM_STEPS=128
+PQN_TEST_NUM_ENVS=128
+
+# ---------------------------------------------------------------------------
+# TransfQMIX (ALG=transf_qmix). Defaults from JaxMARL/baselines/QLearning/config/alg/transf_qmix_smax.yaml
+# Agents and mixer are transformers over one feature row per unit.
+# ---------------------------------------------------------------------------
+
+TQMIX_NUM_ENVS=16
+TQMIX_NUM_STEPS=128
+
+# Gradient steps per update.
+TQMIX_N_MINI_UPDATES=4
+
+# Replay buffer (same meaning and memory cost as QL_BUFFER_SIZE; JaxMARL default is 3000).
+TQMIX_BUFFER_SIZE=1500
+TQMIX_BUFFER_BATCH_SIZE=32
+
+# Agent transformer: embedding size, layers, attention heads, feed-forward size, init scale.
+TQMIX_AGENT_HIDDEN_DIM=32
+TQMIX_AGENT_TRANSF_NUM_LAYERS=2
+TQMIX_AGENT_TRANSF_NUM_HEADS=8
+TQMIX_AGENT_TRANSF_DIM_FF=128
+TQMIX_AGENT_INIT_SCALE=1.0
+
+# Mixer transformer.
+TQMIX_MIXER_TRANSF_NUM_LAYERS=2
+TQMIX_MIXER_TRANSF_NUM_HEADS=8
+TQMIX_MIXER_TRANSF_DIM_FF=128
+TQMIX_MIXER_INIT_SCALE=1.0
+
+# Performer-style approximate attention. JaxMARL's default is True, but it needs
+# baselines/QLearning/utils on the import path; exact attention is cheap with ~11 units.
+TQMIX_USE_FAST_ATTENTION=False
+
+# Batch-normalise observation vectors, and apply ReLU to the embeddings.
+TQMIX_SCALE_INPUTS=True
+TQMIX_EMBEDDER_USE_RELU=True
+
+# Epsilon-greedy exploration, decayed linearly over EPSILON_ANNEAL_TIME env steps per env.
+TQMIX_EPSILON_START=1.0
+TQMIX_EPSILON_FINISH=0.05
+TQMIX_EPSILON_ANNEAL_TIME=100000
+
+# Optimisation. LR_DECAY_TYPE: exp | cos | linear.
+TQMIX_LR=0.005
+TQMIX_LR_DECAY_TYPE=exp
+TQMIX_LR_EXP_DECAY_RATE=0.00002
+TQMIX_LR_WARMUP=10
+TQMIX_EPS_ADAM=0.0000000001
+TQMIX_MAX_GRAD_NORM=1
+TQMIX_TARGET_UPDATE_INTERVAL=10
+
+# Use TD(lambda) targets instead of 1-step DQN targets.
+TQMIX_TD_LAMBDA_LOSS=False
+TQMIX_TD_LAMBDA=0.6
+
+# Greedy evaluation every TEST_INTERVAL env steps over NUM_TEST_EPISODES episodes.
+# TEST_INTERVAL must be at least NUM_STEPS * NUM_ENVS.
+TQMIX_NUM_TEST_EPISODES=32
+TQMIX_TEST_INTERVAL=100000
+
+TQMIX_REW_SCALE=10
+
+# ---------------------------------------------------------------------------
+# SHAQ (ALG=shaq). Defaults from JaxMARL/baselines/QLearning/config/alg/shaq_smax.yaml
+# Credit assignment from Shapley values, estimated by the mixer.
+# ---------------------------------------------------------------------------
+
+# Parallel environments, and rollout length (JaxMARL uses the episode limit, 100 in SMAX).
+SHAQ_NUM_ENVS=8
+SHAQ_NUM_STEPS=100
+
+# Replay buffer (same meaning and memory cost as QL_BUFFER_SIZE; JaxMARL default is 3000).
+SHAQ_BUFFER_SIZE=1500
+SHAQ_BUFFER_BATCH_SIZE=32
+
+# Agent GRU network, and whether all agents share one network.
+SHAQ_AGENT_HIDDEN_DIM=256
+SHAQ_AGENT_INIT_SCALE=1.0
+SHAQ_PARAMETERS_SHARING=True
+
+# Shapley-value mixer: embedding size, hypernetwork size, init scale, samples per estimate,
+# and its own learning rate.
+SHAQ_MIXER_EMBEDDING_DIM=64
+SHAQ_MIXER_HYPERNET_HIDDEN_DIM=256
+SHAQ_MIXER_INIT_SCALE=0.001
+SHAQ_SAMPLE_SIZE=1
+SHAQ_LR_ALPHA=0.0005
+# Fixed alpha estimates instead of learned ones (leave unset to learn them).
+# SHAQ_MANUAL_ALPHA_ESTIMATES=
+
+# Epsilon-greedy exploration, decayed linearly over EPSILON_ANNEAL_TIME env steps per env.
+SHAQ_EPSILON_START=1.0
+SHAQ_EPSILON_FINISH=0.05
+SHAQ_EPSILON_ANNEAL_TIME=100000
+
+# Optimisation (AdamW).
+SHAQ_LR=0.001
+SHAQ_LR_LINEAR_DECAY=False
+SHAQ_EPS_ADAM=0.00001
+SHAQ_WEIGHT_DECAY_ADAM=0.000001
+SHAQ_MAX_GRAD_NORM=10
+SHAQ_TARGET_UPDATE_INTERVAL=200
+
+# Use TD(lambda) targets instead of 1-step DQN targets.
+SHAQ_TD_LAMBDA_LOSS=False
+SHAQ_TD_LAMBDA=0.6
+
+# Greedy evaluation every TEST_INTERVAL env steps over NUM_TEST_EPISODES episodes.
+# TEST_INTERVAL must be at least NUM_STEPS * NUM_ENVS.
+SHAQ_NUM_TEST_EPISODES=32
+SHAQ_TEST_INTERVAL=100000
+
+# ---------------------------------------------------------------------------
+# Weights & Biases logging
+# ---------------------------------------------------------------------------
+
+# W&B team/user name (yaml reads it as ${oc.env:WANDB_ENTITY}).
+WANDB_ENTITY=
+
+# W&B project name.
+PROJECT=jaxmarl-smax
+
+# online | offline | disabled
+WANDB_MODE=disabled

@@ -1,0 +1,529 @@
+"""Route 1 with a Moore machine network (Koul, Greydanus & Fern 2019, sections 3-4).
+
+qbn_fsm.py builds the transition table by quantising the expert's own hidden states as it
+played. The expert's memory evolves continuously, so the same (state code, observation code)
+pair can lead to different next codes, and most pairs are never seen at all.
+
+Here the two QBNs are instead *inserted into the expert's GRU*, giving a Moore machine network
+(MMN) whose memory really is discrete:
+
+    state code --decode--> h, obs --QBN--> o, h' = GRU(h, embed(o)), next state code = encode(h')
+    action = expert Q head on decode(next state code), best legal action
+
+Each step depends on the observation only through its code and on the past only through the
+state code, so the transitions are a fixed function of (state code, observation code): an FSM.
+The MMN is optionally fine-tuned (QBNs and expert weights) to reproduce the expert's actions
+along its trajectories, so it adapts to its quantised memory.
+
+Extraction runs the MMN over the demonstration trajectories and records every
+(state, symbol) -> state transition and each state's action ranking. When playing, a pair the
+extraction never visited is computed with the MMN itself (the same machine, just not listed in
+the table); those steps are counted as table misses.
+
+Only the RNN Q-network experts (IQL, VDN, QMIX) are supported.
+"""
+
+import copy
+from collections import Counter
+
+import numpy as np
+import torch as th
+from safetensors.numpy import load_file
+from torch import nn
+
+from qbn_fsm import QBN, action_loss, q_regret, trajectories
+
+RNN_Q_ALGS = ("iql", "vdn", "qmix")
+
+
+# ---------------------------------------------------------------------------
+# The expert in PyTorch
+# ---------------------------------------------------------------------------
+
+
+class TorchRNNQ(nn.Module):
+    """PyTorch copy of JaxMARL's RNNQNetwork (Dense -> ReLU -> flax GRUCell -> Dense)."""
+
+    def __init__(self, weights_path):
+        super().__init__()
+        w = load_file(str(weights_path))
+        get = lambda *key: th.tensor(np.asarray(w[",".join(("params",) + key)]), dtype=th.float32)
+        gru = ("ScannedRNN_0", "GRUCell_0")
+
+        obs_dim, hidden = get("Dense_0", "kernel").shape
+        n_actions = get("Dense_1", "kernel").shape[1]
+        self.embed = nn.Linear(obs_dim, hidden)
+        self.gate_i = nn.Linear(hidden, 3 * hidden)  # ir, iz, in (with biases)
+        self.gate_h = nn.Linear(hidden, 3 * hidden)  # hr, hz (no bias), hn (bias)
+        self.head = nn.Linear(hidden, n_actions)
+
+        with th.no_grad():
+            # flax kernels are (in, out); torch weights are (out, in)
+            self.embed.weight.copy_(get("Dense_0", "kernel").T)
+            self.embed.bias.copy_(get("Dense_0", "bias"))
+            self.head.weight.copy_(get("Dense_1", "kernel").T)
+            self.head.bias.copy_(get("Dense_1", "bias"))
+            self.gate_i.weight.copy_(th.cat([get(*gru, g, "kernel").T for g in ("ir", "iz", "in")]))
+            self.gate_i.bias.copy_(th.cat([get(*gru, g, "bias") for g in ("ir", "iz", "in")]))
+            self.gate_h.weight.copy_(th.cat([get(*gru, g, "kernel").T for g in ("hr", "hz", "hn")]))
+            self.gate_h.bias.copy_(th.cat([th.zeros(2 * hidden), get(*gru, "hn", "bias")]))
+        self.hidden_dim = hidden
+
+    def step(self, h: th.Tensor, obs: th.Tensor) -> th.Tensor:
+        """One GRU step: flax GRUCell equations."""
+        ir, iz, in_ = self.gate_i(th.relu(self.embed(obs))).chunk(3, dim=-1)
+        hr, hz, hn = self.gate_h(h).chunk(3, dim=-1)
+        r, z = th.sigmoid(ir + hr), th.sigmoid(iz + hz)
+        n = th.tanh(in_ + r * hn)
+        return (1 - z) * n + z * h
+
+    def q(self, h: th.Tensor) -> th.Tensor:
+        return self.head(h)
+
+
+class ExpertQ:
+    """The original expert's Q-values as soft targets (QBN_Q_TEMPERATURE > 0).
+
+    Keeps a frozen copy of the expert, taken before any fine-tuning changes its weights. Q-values
+    are divided by `scale`, the median gap between the best and second-best legal action on the
+    training rows, so a temperature of 1 means "a typical gap": the target gives the second-best
+    action e^-1 of the best's weight on a typical row, and a temperature of 0.3 gives it e^-3.3.
+    """
+
+    def __init__(self, expert: "TorchRNNQ", train_seqs: dict):
+        self.teacher = copy.deepcopy(expert).eval().requires_grad_(False)
+        self.scale = 1.0
+        q = self._unroll(train_seqs)
+        legal = train_seqs["avail"] & train_seqs["mask"].unsqueeze(-1)
+        top2 = q.masked_fill(~legal, -1e9).topk(2, dim=-1).values
+        rows = train_seqs["mask"] & (legal.sum(-1) >= 2)
+        gaps = (top2[..., 0] - top2[..., 1])[rows]
+        self.scale = max(float(gaps.median()), 1e-6) if gaps.numel() else 1.0
+
+    @th.no_grad()
+    def _unroll(self, seqs: dict, batch_size: int = 1024) -> th.Tensor:
+        out = []
+        for s in range(0, seqs["obs"].shape[0], batch_size):
+            obs = seqs["obs"][s : s + batch_size]
+            h = th.zeros(obs.shape[0], self.teacher.hidden_dim, device=obs.device)
+            qs = []
+            for t in range(obs.shape[1]):
+                h = self.teacher.step(h, obs[:, t])
+                qs.append(self.teacher.q(h))
+            out.append(th.stack(qs, dim=1))
+        return th.cat(out) / self.scale
+
+    def attach(self, seqs: dict) -> dict:
+        """Add seqs["expert_q"] (N, T, A): the expert's scaled Q-values along each trajectory. The
+        expert follows the trajectory's own observations, as it did when labelling it."""
+        seqs["expert_q"] = self._unroll(seqs)
+        return seqs
+
+    @th.no_grad()
+    def rows(self, hidden: np.ndarray, device) -> np.ndarray:
+        """Scaled Q-values for flat demo rows, from the expert's recorded hidden states."""
+        h = th.tensor(hidden.reshape(len(hidden), -1), dtype=th.float32, device=device)
+        return th.cat([self.teacher.q(c) for c in h.split(65536)]).cpu().numpy() / self.scale
+
+
+# ---------------------------------------------------------------------------
+# Moore machine network
+# ---------------------------------------------------------------------------
+
+
+def masked(q: th.Tensor, avail: th.Tensor) -> th.Tensor:
+    return q.masked_fill(~avail, -1e9)
+
+
+class MMN(nn.Module):
+    """The expert GRU with a hidden-state QBN and an observation QBN inserted."""
+
+    def __init__(self, expert: TorchRNNQ, hidden_qbn: QBN, obs_qbn: QBN):
+        super().__init__()
+        self.expert, self.hidden_qbn, self.obs_qbn = expert, hidden_qbn, obs_qbn
+
+    def start_code(self, n: int, device) -> th.Tensor:
+        """The state code of the expert's initial all-zero memory."""
+        return self.hidden_qbn.encode(th.zeros(n, self.expert.hidden_dim, device=device))
+
+    def step_codes(self, state_code: th.Tensor, obs_code: th.Tensor) -> th.Tensor:
+        """Next state code from (state code, observation code): the FSM's transition function."""
+        h = self.hidden_qbn.decoder(state_code)
+        o = self.obs_qbn.decoder(obs_code)
+        return self.hidden_qbn.encode(self.expert.step(h, o))
+
+    def q(self, state_code: th.Tensor) -> th.Tensor:
+        """Q-values of a state: the FSM's (Moore) output."""
+        return self.expert.q(self.hidden_qbn.decoder(state_code))
+
+
+# ---------------------------------------------------------------------------
+# Trajectories as padded tensors
+# ---------------------------------------------------------------------------
+
+
+def sequences(demos: dict, device) -> dict:
+    """Each (episode, agent) trajectory as one padded row: obs (N, T, D), acts (N, T),
+    avail (N, T, A), mask (N, T) and rows (N, T) = the demo row index (-1 for padding)."""
+    trajs = trajectories(demos)
+    n, t_max = len(trajs), max(len(r) for r in trajs)
+    rows = np.full((n, t_max), -1, dtype=np.int64)
+    for i, r in enumerate(trajs):
+        rows[i, : len(r)] = r
+    mask = rows >= 0
+    safe = np.where(mask, rows, 0)
+    obs = demos["obs"].reshape(len(demos["obs"]), -1).astype(np.float32)
+    return {
+        "obs": th.tensor(obs[safe], device=device),
+        "acts": th.tensor(demos["acts"][safe].astype(np.int64), device=device),
+        "avail": th.tensor(demos["avail"][safe].astype(bool), device=device),
+        "mask": th.tensor(mask, device=device),
+        "rows": rows,
+    }
+
+
+def select(seqs: dict, idx) -> dict:
+    return {k: v[idx] for k, v in seqs.items() if k != "rows"}
+
+
+@th.no_grad()
+def check_port(expert: TorchRNNQ, seqs: dict, demos: dict) -> float:
+    """Fraction of demo rows where the PyTorch expert, replaying the demo observations, picks the
+    recorded action. Should be ~1.0; anything less means the port doesn't match the JAX expert."""
+    n = seqs["obs"].shape[0]
+    h = th.zeros(n, expert.hidden_dim, device=seqs["obs"].device)
+    correct = total = 0
+    for t in range(seqs["obs"].shape[1]):
+        h = expert.step(h, seqs["obs"][:, t])
+        pred = masked(expert.q(h), seqs["avail"][:, t]).argmax(-1)
+        m = seqs["mask"][:, t]
+        correct += (pred == seqs["acts"][:, t])[m].sum().item()
+        total += m.sum().item()
+    return correct / max(total, 1)
+
+
+def unroll(mmn: MMN, batch: dict):
+    """Run the MMN along a batch of trajectories (observations taken from the demos).
+    Returns (masked Q-values (N, T, A), state codes before each step (N, T, k), after (N, T, k),
+    observation codes (N, T, k_obs))."""
+    n, t_max = batch["obs"].shape[:2]
+    code = mmn.start_code(n, batch["obs"].device)
+    qs, before, after, obs_codes = [], [], [], []
+    for t in range(t_max):
+        o_code = mmn.obs_qbn.encode(batch["obs"][:, t])
+        nxt = mmn.step_codes(code, o_code)
+        qs.append(masked(mmn.q(nxt), batch["avail"][:, t]))
+        before.append(code)
+        after.append(nxt)
+        obs_codes.append(o_code)
+        code = nxt
+    stack = lambda xs: th.stack(xs, dim=1)
+    return stack(qs), stack(before), stack(after), stack(obs_codes)
+
+
+@th.no_grad()
+def mmn_metrics(mmn: MMN, seqs: dict, batch_size: int = 1024) -> dict:
+    """How often the MMN, tracking its own discrete memory, picks the expert's action ("accuracy"),
+    and, when seqs carry "expert_q", the mean expert Q-value its choices give up ("q_regret", in
+    units of the typical Q gap; 0 = always an action the expert values as highly as its own)."""
+    correct = total = regret = 0.0
+    for s in range(0, seqs["obs"].shape[0], batch_size):
+        batch = select(seqs, slice(s, s + batch_size))
+        q, *_ = unroll(mmn, batch)
+        m = batch["mask"]
+        choice = q.argmax(-1)
+        correct += (choice == batch["acts"])[m].sum().item()
+        total += m.sum().item()
+        if "expert_q" in batch:
+            regret += q_regret(choice, batch["expert_q"], batch["avail"])[m].sum().item()
+    out = {"accuracy": correct / max(total, 1)}
+    if "expert_q" in seqs:
+        out["q_regret"] = regret / max(total, 1)
+    return out
+
+
+def mmn_accuracy(mmn: MMN, seqs: dict, batch_size: int = 1024) -> float:
+    return mmn_metrics(mmn, seqs, batch_size)["accuracy"]
+
+
+def val_metrics(mmn: MMN, val: dict) -> dict:
+    """mmn_metrics on the validation trajectories, under the names used in the training history."""
+    out = mmn_metrics(mmn, val)
+    return {"val_mmn_accuracy": out["accuracy"],
+            **({"val_q_regret": out["q_regret"]} if "q_regret" in out else {})}
+
+
+def finetune(mmn: MMN, train: dict, val: dict, epochs: int, batch_size: int, lr: float,
+             prefix: str = "MMN fine-tune", on_epoch=None, temperature: float = 0.0) -> dict:
+    """Train the whole MMN to reproduce the expert's actions, through the straight-through
+    quantisers, so the expert's weights adapt to its discrete memory. The loss is masked
+    cross-entropy to the expert's action, or with temperature > 0 (and train["expert_q"] from
+    ExpertQ.attach) cross-entropy to the expert's softmaxed Q-values (Q-weighted, see action_loss).
+
+    on_epoch(epoch, metrics): called after every epoch with "train_ce", "val_mmn_accuracy" and,
+    when val carries "expert_q", "val_q_regret".
+
+    Returns:
+        dict: the last epoch's metrics.
+    """
+    optimiser = th.optim.Adam(mmn.parameters(), lr=lr)
+    n = train["obs"].shape[0]
+    last = {}
+    for epoch in range(1, epochs + 1):
+        mmn.train()
+        total = 0.0
+        for idx in th.randperm(n, device=train["obs"].device).split(batch_size):
+            batch = select(train, idx)
+            q, *_ = unroll(mmn, batch)
+            m = batch["mask"]
+            expert_q = batch["expert_q"][m] if "expert_q" in batch else None
+            loss = action_loss(q[m], batch["acts"][m], batch["avail"][m], expert_q, temperature)
+            optimiser.zero_grad()
+            loss.backward()
+            optimiser.step()
+            total += loss.item() * len(idx)
+        mmn.eval()
+        last = {"train_ce": total / n, **val_metrics(mmn, val)}
+        if on_epoch:
+            on_epoch(epoch, last)
+        print(f"{prefix} epoch {epoch:3d} | train CE {last['train_ce']:.4f} "
+              f"| val MMN accuracy {last['val_mmn_accuracy']:.3f}"
+              + (f" | val Q regret {last['val_q_regret']:.3f}" if "val_q_regret" in last else ""))
+    return last
+
+
+# ---------------------------------------------------------------------------
+# DAgger for the MMN: let it play, have the expert label what it reaches, retrain
+# ---------------------------------------------------------------------------
+
+
+class MMNStudent:
+    """The MMN itself as a player (used during DAgger, before any FSM is extracted): each agent
+    carries its discrete state code and acts with the best legal action of the new state."""
+
+    def __init__(self, mmn: MMN, device):
+        self.mmn, self.device = mmn, device
+        self.code = None
+
+    def reset(self):
+        self.code = None
+
+    @th.no_grad()
+    def __call__(self, obs_batch: np.ndarray, avail_batch: np.ndarray) -> np.ndarray:
+        n = len(obs_batch)
+        obs = th.tensor(obs_batch.reshape(n, -1), dtype=th.float32, device=self.device)
+        if self.code is None:
+            self.code = self.mmn.start_code(n, self.device)
+        self.code = self.mmn.step_codes(self.code, self.mmn.obs_qbn.encode(obs))
+        avail = th.tensor(np.asarray(avail_batch, dtype=bool), device=self.device)
+        return masked(self.mmn.q(self.code), avail).argmax(-1).cpu().numpy().astype(np.int32)
+
+
+@th.no_grad()
+def rollout_stats(mmn: MMN, seqs: dict, batch_size: int = 1024) -> dict:
+    """On newly collected trajectories, before training on them: how often the MMN agrees with the
+    expert's labels (on-policy accuracy, and with "expert_q" the Q-value given up), and how many
+    distinct state codes / observation symbols they visit."""
+    correct = total = regret = 0.0
+    states, symbols = set(), set()
+    for s in range(0, seqs["obs"].shape[0], batch_size):
+        batch = select(seqs, slice(s, s + batch_size))
+        q, _, after, o_codes = unroll(mmn, batch)
+        m = batch["mask"]
+        choice = q.argmax(-1)
+        correct += (choice == batch["acts"])[m].sum().item()
+        total += m.sum().item()
+        if "expert_q" in batch:
+            regret += q_regret(choice, batch["expert_q"], batch["avail"])[m].sum().item()
+        mask = m.cpu().numpy()
+        for codes, seen in ((after, states), (o_codes, symbols)):
+            seen.update(key(c) for c in codes.round().to(th.int8).cpu().numpy()[mask])
+    out = {"on_policy_accuracy": correct / max(total, 1), "states_visited": len(states),
+           "symbols_visited": len(symbols)}
+    if "expert_q" in seqs:
+        out["on_policy_q_regret"] = regret / max(total, 1)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# FSM extraction
+# ---------------------------------------------------------------------------
+
+
+def key(code) -> bytes:
+    return np.asarray(code, dtype=np.int8).tobytes()
+
+
+@th.no_grad()
+def extract(mmn: MMN, seqs: dict, n_actions: int, batch_size: int = 1024) -> dict:
+    """Run the MMN over the trajectories and list its states, symbols and transitions.
+
+    Returns:
+        dict: "state_codes" (S, k) int8 with the start state first, "obs_codes" (O, k_obs),
+            "table" {(state, symbol): next state}, "visits" {(state, symbol): count},
+            "q" (S, A) each state's Q-values, "action_counts" (S, A) the MMN's chosen (legal)
+            actions per state, "determinism" (1.0 by construction; checked).
+    """
+    device = seqs["obs"].device
+    start = mmn.start_code(1, device)
+    states, obs_syms = {key(start.cpu().numpy()[0]): 0}, {}
+    state_codes, obs_codes = [start.cpu().numpy()[0].astype(np.int8)], []
+    next_counts, action_counts = {}, Counter()
+    events = []  # (trajectory index, state, symbol, next state) for each step, in visit order
+
+    def state_id(code):
+        k = key(code)
+        if k not in states:
+            states[k] = len(states)
+            state_codes.append(np.asarray(code, dtype=np.int8))
+        return states[k]
+
+    def obs_id(code):
+        k = key(code)
+        if k not in obs_syms:
+            obs_syms[k] = len(obs_syms)
+            obs_codes.append(np.asarray(code, dtype=np.int8))
+        return obs_syms[k]
+
+    for s in range(0, seqs["obs"].shape[0], batch_size):
+        batch = select(seqs, slice(s, s + batch_size))
+        q, before, after, o_codes = unroll(mmn, batch)
+        m = batch["mask"].cpu().numpy()
+        acts = q.argmax(-1).cpu().numpy()
+        before, after, o_codes = (x.round().to(th.int8).cpu().numpy() for x in (before, after, o_codes))
+        for i, t in zip(*np.nonzero(m)):
+            pair = (state_id(before[i, t]), obs_id(o_codes[i, t]))
+            nxt = state_id(after[i, t])
+            events.append((s + i, pair[0], pair[1], nxt))
+            next_counts.setdefault(pair, Counter())[nxt] += 1
+            action_counts[(nxt, int(acts[i, t]))] += 1
+
+    table = {p: c.most_common(1)[0][0] for p, c in next_counts.items()}
+    visits = {p: sum(c.values()) for p, c in next_counts.items()}
+    agreeing = sum(c.most_common(1)[0][1] for c in next_counts.values())
+    codes = np.stack(state_codes)
+    counts = np.zeros((len(codes), n_actions), dtype=np.int64)
+    for (st, a), c in action_counts.items():
+        counts[st, a] = c
+    q_all = mmn.q(th.tensor(codes, dtype=th.float32, device=device)).cpu().numpy()
+    return {
+        "state_codes": codes,
+        "obs_codes": np.stack(obs_codes),
+        "table": table,
+        "visits": visits,
+        "q": q_all,
+        "action_counts": counts,
+        "determinism": agreeing / max(sum(visits.values()), 1),
+        "events": np.array(events, dtype=np.int64).reshape(-1, 4),
+    }
+
+
+# ---------------------------------------------------------------------------
+# The FSM as a policy
+# ---------------------------------------------------------------------------
+
+
+class MMNPolicy:
+    """Plays the extracted FSM, one current state per agent.
+
+    Each step: encode the observation into a symbol, follow the table's transition, and act with
+    the new state's highest-ranked (by Q) legal action. A (state, symbol) pair missing from the
+    table is computed with the MMN (exactly what the machine does there) and added to the table;
+    such steps count as misses. "state" is each agent's state in the minimised machine (states
+    first reached at play time get new ids after the minimised ones).
+    """
+
+    def __init__(self, mmn: MMN, fsm: dict, block: np.ndarray, device):
+        self.mmn, self.device = mmn, device
+        self.state_codes = list(fsm["state_codes"])
+        self.states = {key(c): i for i, c in enumerate(self.state_codes)}
+        self.obs_syms = {key(c): i for i, c in enumerate(fsm["obs_codes"])}
+        self.obs_codes = list(fsm["obs_codes"])
+        self.table = dict(fsm["table"])
+        self.ranked = [np.argsort(-q, kind="stable") for q in fsm["q"]]
+        self.block = list(block)
+        self.n_blocks = int(block.max()) + 1
+        self.start = 0
+        self.raw = None
+        self.state = None
+        self.steps = self.misses = 0
+
+    def reset(self):
+        self.raw = self.state = None
+
+    def _symbol(self, code: np.ndarray) -> int:
+        k = key(code)
+        if k not in self.obs_syms:
+            self.obs_syms[k] = len(self.obs_codes)
+            self.obs_codes.append(code.astype(np.int8))
+        return self.obs_syms[k]
+
+    @th.no_grad()
+    def _add_state(self, code: np.ndarray) -> int:
+        k = key(code)
+        if k not in self.states:
+            self.states[k] = len(self.state_codes)
+            self.state_codes.append(code.astype(np.int8))
+            q = self.mmn.q(th.tensor(code[None], dtype=th.float32, device=self.device))[0]
+            self.ranked.append(np.argsort(-q.cpu().numpy(), kind="stable"))
+            self.block.append(self.n_blocks)
+            self.n_blocks += 1
+        return self.states[k]
+
+    @th.no_grad()
+    def step(self, obs_batch: np.ndarray, avail_batch: np.ndarray, valid: np.ndarray | None = None):
+        n = len(obs_batch)
+        valid = np.ones(n, dtype=bool) if valid is None else valid
+        obs_t = th.tensor(obs_batch.reshape(n, -1), dtype=th.float32, device=self.device)
+        o_codes = self.mmn.obs_qbn.encode(obs_t).round().to(th.int8).cpu().numpy()
+        if self.raw is None:
+            self.raw = np.full(n, self.start)
+
+        symbols = np.array([self._symbol(c) for c in o_codes])
+        nxt = np.array([self.table.get((s, o), -1) for s, o in zip(self.raw, symbols)])
+        miss = (nxt < 0) & valid
+        nxt[(nxt < 0) & ~valid] = self.raw[(nxt < 0) & ~valid]  # padding rows: stay put
+        if miss.any():
+            s_codes = th.tensor(np.stack([self.state_codes[s] for s in self.raw[miss]]),
+                                dtype=th.float32, device=self.device)
+            new = self.mmn.step_codes(s_codes, th.tensor(o_codes[miss], dtype=th.float32, device=self.device))
+            new = new.round().to(th.int8).cpu().numpy()
+            for j, i in enumerate(np.flatnonzero(miss)):
+                nxt[i] = self._add_state(new[j])
+                self.table[(int(self.raw[i]), int(symbols[i]))] = int(nxt[i])
+        self.steps += int(valid.sum())
+        self.misses += int(miss.sum())
+        self.raw = nxt
+        self.state = np.array([self.block[s] for s in nxt])
+        return np.array([next(a for a in self.ranked[s] if avail[a]) if avail.any() else 0
+                         for s, avail in zip(nxt, avail_batch)], dtype=np.int32)
+
+    def __call__(self, obs_batch: np.ndarray, avail_batch: np.ndarray) -> np.ndarray:
+        """Student interface used by run_policy's episode runner."""
+        return self.step(obs_batch, avail_batch)
+
+
+def evaluate_offline(policy: MMNPolicy, mmn: MMN, seqs: dict, demos: dict) -> dict:
+    """On held-out expert trajectories: teacher-forced accuracy (state = encoded expert hidden
+    state), closed-loop accuracy (the FSM tracks its own state; misses computed by the MMN) and
+    the table miss rate."""
+    device = seqs["obs"].device
+    with th.no_grad():
+        codes = mmn.hidden_qbn.encode(th.tensor(demos["hidden"].reshape(len(demos["hidden"]), -1),
+                                                dtype=th.float32, device=device))
+        q = masked(mmn.q(codes), th.tensor(demos["avail"].astype(bool), device=device))
+        teacher = (q.argmax(-1).cpu().numpy() == demos["acts"]).mean()
+
+    policy.reset()
+    policy.steps = policy.misses = 0
+    obs, avail, mask = (seqs[k].cpu().numpy() for k in ("obs", "avail", "mask"))
+    correct = 0
+    for t in range(obs.shape[1]):
+        act = policy.step(obs[:, t], avail[:, t], valid=mask[:, t])
+        correct += (act == seqs["acts"][:, t].cpu().numpy())[mask[:, t]].sum()
+    policy.reset()
+    return {
+        "teacher_forced_accuracy": float(teacher),
+        "closed_loop_accuracy": float(correct / mask.sum()),
+        "table_miss_rate": policy.misses / max(policy.steps, 1),
+    }
