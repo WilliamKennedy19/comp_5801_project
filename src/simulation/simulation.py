@@ -32,60 +32,88 @@ import replay_export
 import run_dirs
 from policy.policy import Policy
 from policy.policy_config.policy_config import PolicyConfiguration
+from policy.policy_config.policy_config import ENV_FILES
+from simulation.fsm_ally_env import FSMAllySMAX, JaxMMNFSM
 from simulation.simulation_config.simulation_config import SimulationConfiguration
 from simulation.trainer import Trainer
 from simulation.utils import demo_names, stack_demos
-from teams.team import Ally, Enemy
+from teams.team import BlueTeam, RedTeam
+
+
+# Algorithms the red team can learn against the blue FSM: their make_train takes the env, and their
+# observations (raw + one-hot id) carry over to red's side unchanged
+RED_TRAINABLE = ("iql", "vdn", "qmix")
 
 
 class Simulation:
-    """A battle on one SMAX map between the ally team and the enemy team.
+    """A battle on one SMAX map between the blue team (SMAX's "ally" units, .blue_env) and the red
+    team (SMAX's "enemy" units, .red_env).
 
     The settings come from three places: the simulation itself (SimulationConfiguration), each
     team (which side it plays and which policy controls it), and the policy hyperparameters
     (PolicyConfiguration, from the file for each team's ALG).
 
-    The enemy is either the built-in heuristic (ALG=heuristic in .enemy_env; the jitted
-    HeuristicEnemySMAX env) or a loaded policy (a trained network, or an FSM passed as
-    enemy_fsm). A loaded enemy plays on the two-team SMAX env in a Python loop, which is fine for
-    evaluating but not for training. The ally can likewise be an FSM (ally_fsm).
+    Red is either the built-in heuristic (ALG=heuristic in .red_env; the jitted
+    HeuristicEnemySMAX env) or a loaded policy (a trained network, or an FSM object passed as
+    red_fsm_controller). A loaded red team plays on the two-team SMAX env in a Python loop, which is
+    fine for evaluating but not for training. Blue can likewise be an FSM object (blue_fsm_controller).
 
-    run() trains the ally's policy and/or evaluates it, as SimulationConfiguration.TRAIN and
-    EVALUATE say. Training is against the heuristic enemy only.
+    run() trains the learning team's policy and/or evaluates it, as SimulationConfiguration.TRAIN
+    and EVALUATE say. TRAIN_TEAM picks the learning team: blue (against the heuristic red team)
+    or red (against blue played by the extracted FSM in FSM_PATH, on the jitted
+    FSMAllySMAX env).
     """
 
     def __init__(
         self,
         sim_config: SimulationConfiguration | None = None,
-        ally: Ally | None = None,
-        enemy: Enemy | None = None,
+        blue: BlueTeam | None = None,
+        red: RedTeam | None = None,
         policy_config: PolicyConfiguration | None = None,
-        enemy_policy_config: PolicyConfiguration | None = None,
-        ally_fsm=None,
-        enemy_fsm=None,
+        red_policy_config: PolicyConfiguration | None = None,
+        blue_fsm_controller=None,
+        red_fsm_controller=None,
     ):
         self.sim_config = sim_config or SimulationConfiguration()
-        self.ally = ally or Ally()
-        self.enemy = enemy or Enemy()
-        self.policy_config = policy_config or PolicyConfiguration.for_alg(self.ally.model_config.ALG)
-        self.enemy_policy_config = enemy_policy_config
-        self.ally_fsm = ally_fsm
-        self.enemy_fsm = enemy_fsm
+        self.blue = blue or BlueTeam()
+        self.red = red or RedTeam()
+        # The team whose policy is trained and evaluated
+        self.learner = self.red if self.red_training else self.blue
+        alg = self.learner.model_config.ALG
+        self.policy_config = policy_config or (
+            PolicyConfiguration.for_alg(alg) if alg in ENV_FILES else PolicyConfiguration()
+        )
+        self.red_policy_config = red_policy_config
+        self.blue_fsm_controller = blue_fsm_controller
+        self.red_fsm_controller = red_fsm_controller
+        self._blue_fsm = None  # the JAX FSM for FSMAllySMAX, loaded once
         self.trainer = Trainer(self)
 
     # -----------------------------------------------------------------------
     # Settings and environment
     # -----------------------------------------------------------------------
 
+    @property
+    def red_training(self) -> bool:
+        """Whether the red team learns, against blue played by an FSM (TRAIN_TEAM=red_team)."""
+        return self.sim_config.TRAIN_TEAM == "red_team"
+
+    @property
+    def run_alg(self) -> str:
+        """The learner's folder name under output/<MAP>/: its ALG, prefixed with red_ for the red
+        team so its runs are never mistaken for blue experts (e.g. by distillation)."""
+        alg = self.learner.model_config.ALG
+        return f"red_{alg}" if self.red_training else alg
+
     def train_config(self) -> dict:
-        """The ally policy's settings plus the simulation's, as JaxMARL's make_train reads them."""
+        """The learner's policy settings plus the simulation's, as JaxMARL's make_train reads them."""
         return self.policy_config.train_config(self.sim_config.model_dump())
 
-    def enemy_train_config(self) -> dict:
-        """The enemy policy's settings plus the simulation's (only for a trained-network enemy)."""
-        if self.enemy_policy_config is None:
-            self.enemy_policy_config = PolicyConfiguration.for_alg(self.enemy.model_config.ALG)
-        return self.enemy_policy_config.train_config(self.sim_config.model_dump())
+    def red_train_config(self) -> dict:
+        """Red's policy settings plus the simulation's (only for a trained-network red team)."""
+        if self.red_policy_config is None:
+            self.red_policy_config = PolicyConfiguration.for_alg(self.red.model_config.ALG)
+        return self.red_policy_config.train_config(self.sim_config.model_dump())
 
     def make_env(self):
         """The SMAX environment described by the simulation settings.
@@ -95,15 +123,38 @@ class Simulation:
         ENV_KWARGS (attack_mode, enemy_shoots) are dropped there.
         """
         cfg = self.sim_config
-        if not self.enemy.is_learned:
-            return make(cfg.ENV_NAME, scenario=map_name_to_scenario(cfg.MAP_NAME), **cfg.ENV_KWARGS)
         kwargs = {k: v for k, v in cfg.ENV_KWARGS.items() if k not in ("attack_mode", "enemy_shoots")}
+        if self.red_training and not self.blue_is_network:
+            return FSMAllySMAX(self.blue_fsm(), scenario=map_name_to_scenario(cfg.MAP_NAME), **kwargs)
+        if self.red_training:  # red evaluated against a trained blue network
+            return make("SMAX", scenario=map_name_to_scenario(cfg.MAP_NAME), **kwargs)
+        if not self.red.is_learned:
+            return make(cfg.ENV_NAME, scenario=map_name_to_scenario(cfg.MAP_NAME), **cfg.ENV_KWARGS)
         return make("SMAX", scenario=map_name_to_scenario(cfg.MAP_NAME), **kwargs)
 
+    @property
+    def blue_is_network(self) -> bool:
+        """With TRAIN_TEAM=red_team: blue is a trained network (.blue_env ALG=vdn etc., its run from
+        RUN_ID / RUN_FOLDER in .blue_env) rather than the FSM. Red can only be evaluated then."""
+        return self.blue.model_config.ALG not in ("fsm", "heuristic")
+
+    def blue_fsm(self) -> JaxMMNFSM:
+        """The FSM that plays blue when red learns: FSM_PATH in .blue_env, with ALG=fsm."""
+        blue = self.blue.model_config
+        if blue.ALG != "fsm" or not blue.FSM_PATH:
+            raise ValueError(
+                "TRAIN_TEAM=red_team trains red against an extracted FSM playing blue: set ALG=fsm "
+                "and FSM_PATH=<student folder or _qbn.pt> in .blue_env"
+            )
+        if self._blue_fsm is None:
+            self._blue_fsm = JaxMMNFSM(blue.FSM_PATH)
+            print(f"Blue team: FSM {self._blue_fsm.path}")
+        return self._blue_fsm
+
     def make_rollout_env(self, env):
-        """Wrap env the way the ally's trainer did, so its policy sees the same observations as in training."""
+        """Wrap env the way the learner's trainer did, so its policy sees the same observations as in training."""
         log_env = SMAXLogWrapper(env)
-        alg = self.ally.model_config.ALG
+        alg = self.learner.model_config.ALG
         if alg == "ippo":
             # Raw SMAX observations
             return CTRolloutManager(log_env, batch_size=1, preprocess_obs=False)
@@ -192,8 +243,10 @@ class Simulation:
 
                 if record is not None:
                     student_state = getattr(student, "state", None)
+                    # Replays label actions as blue's, so a red learner's actions are left out
+                    shown = (None, None) if self.red_training else (action, expert_action)
                     record.append(replay_export.frame(
-                        env, state.state, action, expert_action,
+                        env, state.state, *shown,
                         None if student_state is None else np.array(student_state),
                     ))
 
@@ -218,17 +271,21 @@ class Simulation:
 
         return run_episode
 
-    def _make_two_team_runner(self, env, ally_policy: Policy, enemy_policy: Policy):
+    def _make_two_team_runner(self, env, ally_policy: Policy, enemy_policy: Policy, learner: str = "blue"):
         """Episode runner for the two-team SMAX env: same interface as make_episode_runner.
 
         Each team's observations are formatted the way its algorithm was trained on
         (Team.obs_format): the unit's observation, plus its one-hot id within its team for the
-        Q-learning algorithms, and zeros for dead units. SMAX decodes the enemy's actions in the
-        enemy's own frame, so no action mirroring is needed here.
+        Q-learning algorithms, and zeros for dead units. SMAX orders red's observations and attack
+        targets from red's side but does not mirror positions or movement, so a network trained as
+        blue sees unfamiliar situations when it plays red; networks trained as red are fine.
+
+        learner: "blue" or "red", whose demos, return and win the episode reports. Replays record
+        blue's actions either way, and "expert" actions only for a blue learner.
         """
         n_allies = env.num_allies
         allies, enemies = env.agents[:n_allies], env.agents[n_allies:]
-        ally_fmt, enemy_fmt = self.ally.obs_format(), self.enemy.obs_format()
+        ally_fmt, enemy_fmt = self.blue.obs_format(), self.red.obs_format()
 
         reset = jax.jit(env.reset)
         step = jax.jit(env.step_env)
@@ -265,14 +322,18 @@ class Simulation:
                 action = ally_policy.act(ally_obs, ally_done, ally_avail, key_pi)
                 enemy_action = enemy_policy.act(enemy_obs, enemy_done, enemy_avail, key_enemy)
 
-                # Record only allies still alive at this step
-                alive = ~np.asarray(ally_done)
-                demos["obs"].append(np.asarray(ally_obs)[alive])
-                demos["avail"].append(np.asarray(ally_avail)[alive])
-                demos["acts"].append(np.asarray(action)[alive])
-                hstate = ally_policy.hstate
-                hidden = np.zeros((len(allies), 0)) if hstate is None else np.asarray(hstate)
-                demos["hidden"].append(hidden.reshape(len(allies), -1)[alive])
+                # Record only the learner's units still alive at this step
+                if learner == "red":
+                    l_done, l_obs, l_avail, l_act, l_pol = enemy_done, enemy_obs, enemy_avail, enemy_action, enemy_policy
+                else:
+                    l_done, l_obs, l_avail, l_act, l_pol = ally_done, ally_obs, ally_avail, action, ally_policy
+                alive = ~np.asarray(l_done)
+                demos["obs"].append(np.asarray(l_obs)[alive])
+                demos["avail"].append(np.asarray(l_avail)[alive])
+                demos["acts"].append(np.asarray(l_act)[alive])
+                hstate = l_pol.hstate
+                hidden = np.zeros((len(alive), 0)) if hstate is None else np.asarray(hstate)
+                demos["hidden"].append(hidden.reshape(len(alive), -1)[alive])
                 demos["agent"].append(np.flatnonzero(alive).astype(np.int32))
                 demos["step"].append(np.full(int(alive.sum()), t, dtype=np.int32))
 
@@ -289,7 +350,7 @@ class Simulation:
                 if record is not None:
                     student_state = getattr(student, "state", None)
                     record.append(replay_export.frame(
-                        env, state, action, expert_action,
+                        env, state, action, expert_action if learner == "blue" else None,
                         None if student_state is None else np.array(student_state),
                     ))
 
@@ -298,10 +359,14 @@ class Simulation:
                 obs, state, rewards, dones, _ = step(key_s, state, actions)
                 ally_done = jnp.array([dones[a] for a in allies])
                 enemy_done = jnp.array([dones[a] for a in enemies])
-                ally_return += float(rewards[allies[0]])
+                ally_return += float(rewards[(enemies if learner == "red" else allies)[0]])
 
                 if dones["__all__"]:
-                    won = not bool(np.asarray(state.unit_alive)[n_allies:].any())
+                    alive_now = np.asarray(state.unit_alive)
+                    if learner == "red":
+                        won = not alive_now[:n_allies].any() and bool(alive_now[n_allies:].any())
+                    else:
+                        won = not bool(alive_now[n_allies:].any())
                     if record is not None:
                         record.append(replay_export.frame(env, state))
                     break
@@ -316,29 +381,63 @@ class Simulation:
     # -----------------------------------------------------------------------
 
     def evaluate(self, run_dir: Path):
-        """Evaluate the ally's policy from run_dir, writing summary.json, demos and replays to
-        <run>/eval (against the heuristic enemy) or <run>/eval_vs_<enemy ALG> (against a loaded one)."""
+        """Evaluate the learner's policy from run_dir, writing summary.json, demos and replays to
+        <run>/eval (blue against the heuristic enemy, or red against the blue FSM) or
+        <run>/eval_vs_<enemy ALG> (blue against a loaded enemy). Wins, returns and demos are the
+        learner's."""
         cfg = self.sim_config
-        alg = self.ally.model_config.ALG
-        enemy_alg = self.enemy.model_config.ALG
+        alg = self.learner.model_config.ALG
+        # Red evaluated against a trained blue network (two-team env), not the blue FSM
+        blue_net = self.red_training and self.blue_is_network
+        # The opponent, as recorded in the summary and replays
+        if blue_net:
+            enemy_alg = f"blue_{self.blue.model_config.RUN_FOLDER or self.blue.model_config.ALG}"
+        else:
+            enemy_alg = "fsm" if self.red_training else self.red.model_config.ALG
         # The expert's own evaluation (against the heuristic) is what distillation reads from
         # <run>/eval; fights against a loaded enemy go in a folder of their own
-        eval_dir = run_dir / ("eval" if not self.enemy.is_learned else f"eval_vs_{enemy_alg}")
+        loaded_enemy = self.red.is_learned and not self.red_training
+        if loaded_enemy:
+            # e.g. eval_vs_vdn (a blue expert playing red) or eval_vs_red_vdn (a network trained as red)
+            enemy_alg = self.red.model_config.RUN_FOLDER or enemy_alg
+        eval_dir = run_dir / (f"eval_vs_{enemy_alg}" if loaded_enemy or blue_net else "eval")
         eval_dir.mkdir(parents=True, exist_ok=True)
-        print(f"Evaluating run {run_dir} against the {enemy_alg} enemy")
+        if blue_net:
+            print(f"Evaluating red run {run_dir} against the blue {self.blue.model_config.ALG} network")
+        elif self.red_training:
+            print(f"Evaluating red run {run_dir} against the blue FSM")
+        else:
+            print(f"Evaluating run {run_dir} against the {enemy_alg} enemy")
 
         env = self.make_env()
-        policy = self.ally.load_policy(
-            env, self.train_config(), cfg.MAP_NAME, run_id=run_dir.name, greedy=cfg.GREEDY,
-            fsm=self.ally_fsm,
-        )
-        enemy_policy = None
-        if self.enemy.is_learned:
-            enemy_policy = self.enemy.load_policy(
-                env, self.enemy_train_config(), cfg.MAP_NAME,
-                run_id=self.enemy.model_config.RUN_ID, greedy=cfg.GREEDY, fsm=self.enemy_fsm,
+        if self.red_training:
+            # Red's trained network, on FSMAllySMAX (whose agents are the red units)
+            policy = self.red.load_policy(
+                env, self.train_config(), cfg.MAP_NAME, run_id=run_dir.name, greedy=cfg.GREEDY,
+                alg_dir=self.run_alg,
             )
-        run_episode = self.make_episode_runner(env, policy, enemy_policy)
+        else:
+            policy = self.blue.load_policy(
+                env, self.train_config(), cfg.MAP_NAME, run_id=run_dir.name, greedy=cfg.GREEDY,
+                fsm=self.blue_fsm_controller,
+            )
+        enemy_policy = None
+        if loaded_enemy:
+            enemy_policy = self.red.load_policy(
+                env, self.red_train_config(), cfg.MAP_NAME,
+                run_id=self.red.model_config.RUN_ID, greedy=cfg.GREEDY, fsm=self.red_fsm_controller,
+                alg_dir=self.red.model_config.RUN_FOLDER,
+            )
+        if blue_net:
+            # Blue's trained network: its run from RUN_ID / RUN_FOLDER in .blue_env
+            blue_cfg = PolicyConfiguration.for_alg(self.blue.model_config.ALG).train_config(cfg.model_dump())
+            blue_policy = self.blue.load_policy(
+                env, blue_cfg, cfg.MAP_NAME, run_id=self.blue.model_config.RUN_ID, greedy=cfg.GREEDY,
+                alg_dir=self.blue.model_config.RUN_FOLDER,
+            )
+            run_episode = self._make_two_team_runner(env, blue_policy, policy, learner="red")
+        else:
+            run_episode = self.make_episode_runner(env, policy, enemy_policy)
         print("Compiling the policy and environment; the first episode takes 10-30 s...")
 
         started = run_dirs.now()
@@ -357,7 +456,7 @@ class Simulation:
                     replay_export.env_info(env, getattr(state_seq[0][1], "state", state_seq[0][1])),
                     {"alg": alg, "map": cfg.MAP_NAME, "policy": "expert", "enemy": enemy_alg, "episode": i,
                      "seed": cfg.SEED, "won": bool(won), "return": round(ally_return, 3),
-                     "run_id": run_dir.name},
+                     "run_id": run_dir.name, "team": cfg.TRAIN_TEAM},
                     replay_export.action_names(env),
                 )
 
@@ -367,10 +466,15 @@ class Simulation:
             )
 
         wins = int(np.sum(all_won))
-        print(f"\n{alg.upper()} on {cfg.MAP_NAME}: won {wins}/{cfg.EPISODES} ({wins / cfg.EPISODES:.3f})")
+        team = "red " if self.red_training else ""
+        print(f"\n{team}{alg.upper()} on {cfg.MAP_NAME}: won {wins}/{cfg.EPISODES} ({wins / cfg.EPISODES:.3f})")
 
         summary = {
-            "run_id": run_dir.name, "alg": alg, "enemy": enemy_alg, "map": cfg.MAP_NAME,
+            "run_id": run_dir.name, "alg": alg, "team": cfg.TRAIN_TEAM, "enemy": enemy_alg,
+            **({"blue_fsm": str(self.blue_fsm().path)} if self.red_training and not blue_net else {}),
+            **({"enemy_run": str(self.red.run_dir)} if loaded_enemy and self.red.run_dir else {}),
+            **({"opponent_run": str(self.blue.run_dir)} if blue_net else {}),
+            "map": cfg.MAP_NAME,
             "started": started, "finished": run_dirs.now(),
             "episodes": cfg.EPISODES, "seed": cfg.SEED, "greedy": cfg.GREEDY,
             "wins": wins, "win_rate": wins / cfg.EPISODES,
@@ -394,34 +498,49 @@ class Simulation:
     # -----------------------------------------------------------------------
 
     def resolve_run(self) -> Path:
-        """The run folder to evaluate: RUN_ID, else the newest run with trained weights, else legacy
-        weights imported into a new run."""
+        """The run folder to evaluate: RUN_ID, else the newest run with trained weights, else (blue
+        only) legacy weights imported into a new run."""
         cfg = self.sim_config
-        alg = self.ally.model_config.ALG
-        run_dir = run_dirs.find_run(cfg.MAP_NAME, alg, cfg.RUN_ID) or run_dirs.import_legacy_run(cfg.MAP_NAME, alg)
+        alg = self.run_alg
+        run_dir = run_dirs.find_run(cfg.MAP_NAME, alg, cfg.RUN_ID)
+        if run_dir is None and not self.red_training:
+            run_dir = run_dirs.import_legacy_run(cfg.MAP_NAME, alg)
         if run_dir is None or not (run_dir / run_dirs.WEIGHTS).exists():
             where = run_dir or run_dirs.OUTPUT_DIR / cfg.MAP_NAME / alg
             raise FileNotFoundError(f"No trained weights for {alg} on {cfg.MAP_NAME} in {where}. Train them first (TRAIN=True).")
         return run_dir
 
     def train_run(self) -> Path:
-        """Train the ally's policy in a new run folder.
+        """Train the learner's policy in a new run folder.
 
-        Writes output/<MAP_NAME>/<ALG>/<run_id>/run.json and train/{weights.safetensors, metrics.csv}.
+        Writes output/<MAP_NAME>/<ALG or red_ALG>/<run_id>/run.json and
+        train/{weights.safetensors, metrics.csv}.
         """
-        if self.enemy.is_learned:
+        if self.red_training:
+            if self.blue_is_network:
+                raise NotImplementedError(
+                    "Red trains against the blue FSM only (ALG=fsm and FSM_PATH in .blue_env). With a "
+                    "trained blue network in .blue_env, set TRAIN=False to evaluate red against it."
+                )
+            if self.red.model_config.ALG not in RED_TRAINABLE:
+                raise NotImplementedError(
+                    f"The red team can be trained with {', '.join(RED_TRAINABLE)} (ALG in .red_env), "
+                    f"not {self.red.model_config.ALG}"
+                )
+        elif self.red.is_learned:
             raise NotImplementedError(
-                "Training is against the heuristic enemy only; set ALG=heuristic in .enemy_env "
-                "or TRAIN=False to evaluate against the loaded enemy"
+                "Blue trains against the heuristic red team only; set ALG=heuristic in .red_env, "
+                "TRAIN=False to evaluate against the loaded red team, or TRAIN_TEAM=red_team to train red"
             )
         cfg = self.sim_config
-        alg = self.ally.model_config.ALG
-        run_dir = run_dirs.create_run_directory(cfg.MAP_NAME, alg, cfg.RUN_LABEL)
+        alg = self.learner.model_config.ALG
+        run_dir = run_dirs.create_run_directory(cfg.MAP_NAME, self.run_alg, cfg.RUN_LABEL)
         print(f"Run folder: {run_dir}")
 
         run_dirs.write_run_json(run_dir, {
-            "map": cfg.MAP_NAME, "alg": alg, "label": cfg.RUN_LABEL, "status": "training",
-            "started": run_dirs.now(), "jaxmarl_commit": run_dirs.jaxmarl_commit(),
+            "map": cfg.MAP_NAME, "alg": alg, "team": cfg.TRAIN_TEAM, "label": cfg.RUN_LABEL,
+            "status": "training", "started": run_dirs.now(), "jaxmarl_commit": run_dirs.jaxmarl_commit(),
+            **({"blue_fsm": str(self.blue_fsm().path)} if self.red_training else {}),
             "config": self.train_config(),
         })
         try:
@@ -435,7 +554,7 @@ class Simulation:
         return run_dir
 
     def run(self):
-        """Train and/or evaluate the ally's policy, as TRAIN and EVALUATE in the simulation settings say."""
+        """Train and/or evaluate the learner's policy, as TRAIN and EVALUATE in the simulation settings say."""
         run_dir = self.train_run() if self.sim_config.TRAIN else None
         if self.sim_config.EVALUATE:
             self.evaluate(run_dir or self.resolve_run())

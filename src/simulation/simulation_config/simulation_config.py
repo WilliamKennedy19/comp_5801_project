@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -30,10 +30,15 @@ class SimulationConfiguration(BaseSettings):
         }
     )
 
-    # What a run does: train the ally's policy in a new run folder, and/or evaluate a run's
+    # What a run does: train the learning team's policy in a new run folder, and/or evaluate a run's
     # policy (the one just trained, else RUN_ID, else the newest run with weights)
     TRAIN: bool = True
     EVALUATE: bool = True
+    # Which team learns and is evaluated:
+    #   blue_team  blue's ALG (.blue_env), against the red team's heuristic (runs in output/<MAP>/<ALG>/)
+    #   red_team   red's ALG (.red_env: iql, vdn or qmix), against blue played by the FSM in .blue_env
+    #              (ALG=fsm, FSM_PATH=...); runs in output/<MAP>/red_<ALG>/
+    TRAIN_TEAM: Literal["blue_team", "red_team"] = "blue_team"
 
     # Output runs: output/<MAP_NAME>/<ALG>/<run_id>/{run.json,train,eval,students} (see run_dirs.py)
     # Optional label appended to a new run's id, e.g. "hidden128"

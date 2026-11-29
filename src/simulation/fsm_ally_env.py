@@ -1,0 +1,215 @@
+"""SMAX with the blue team played by an extracted FSM, so the red team can be trained against it.
+
+The blue team (SMAX's "ally" units) is controlled by a finite-state machine extracted with
+METHOD=qbn and QBN_MMN=True (fsm_distillation/mmn.py). The red team (SMAX's "enemy" units) is
+exposed as the env's agents, so JaxMARL's trainers learn the red policy exactly as they learn blue
+against the heuristic.
+
+The FSM is run as its Moore machine network (MMN), ported to JAX so it can sit inside the jitted
+training loop. That is the same machine as the extracted table: the table only lists the
+transitions the MMN made on the training data, and MMNPolicy computes any missing one with the MMN.
+Each step, per blue unit:
+
+    symbol = obs QBN encoder(obs)                 next state = hidden QBN encoder(GRU(h, ô))
+    h      = hidden QBN decoder(current state)    action     = best legal action of the expert's
+    ô      = obs QBN decoder(symbol)                           Q head on hidden decoder(next state)
+
+Blue must stay SMAX's ally side, the side the FSM was trained on: SMAX gives the second team its
+own observation order but does not mirror movement, so the FSM would walk the wrong way as red.
+"""
+
+from functools import partial
+from pathlib import Path
+
+import jax
+import jax.numpy as jnp
+from flax.struct import dataclass
+from jaxmarl.environments.multi_agent_env import MultiAgentEnv
+from jaxmarl.environments.smax.smax_env import SMAX
+
+import run_dirs
+
+
+def find_fsm_file(path: str | Path) -> Path:
+    """The _qbn.pt file of an extracted FSM. path may be the file or its student folder, absolute or
+    relative to src/ (e.g. output/3m/vdn/<run>/students/qbn_<time>_<label>)."""
+    p = Path(path)
+    if not p.is_absolute():
+        p = run_dirs.SRC_DIR / p
+    if p.is_dir():
+        found = sorted(p.glob("*_qbn.pt"))
+        if len(found) != 1:
+            raise FileNotFoundError(f"Expected one *_qbn.pt in {p}, found {len(found)}")
+        p = found[0]
+    if not p.exists():
+        raise FileNotFoundError(f"No FSM at {p}")
+    return p
+
+
+class JaxMMNFSM:
+    """An extracted FSM (its fine-tuned MMN, from <student>/<...>_qbn.pt) as pure JAX functions."""
+
+    def __init__(self, path: str | Path):
+        import torch  # only to read the checkpoint
+
+        self.path = find_fsm_file(path)
+        saved = torch.load(self.path, map_location="cpu", weights_only=False)
+        if "mmn" not in saved:
+            raise ValueError(
+                f"{self.path} is a table-method FSM (QBN_MMN=False). Only MMN FSMs can be run in JAX; "
+                "extract one with QBN_MMN=True."
+            )
+        sd = {k: v.detach().cpu().numpy() for k, v in saved["mmn"].items()}
+
+        def dense(name):  # torch Linear (out, in) -> x @ W + b
+            return jnp.asarray(sd[f"{name}.weight"].T), jnp.asarray(sd[f"{name}.bias"])
+
+        self.params = {
+            "embed": dense("expert.embed"),
+            "gate_i": dense("expert.gate_i"),
+            "gate_h": dense("expert.gate_h"),
+            "head": dense("expert.head"),
+            "h_enc0": dense("hidden_qbn.encoder.0"), "h_enc2": dense("hidden_qbn.encoder.2"),
+            "h_dec0": dense("hidden_qbn.decoder.0"), "h_dec2": dense("hidden_qbn.decoder.2"),
+            "o_enc0": dense("obs_qbn.encoder.0"), "o_enc2": dense("obs_qbn.encoder.2"),
+            "o_dec0": dense("obs_qbn.decoder.0"), "o_dec2": dense("obs_qbn.decoder.2"),
+        }
+        self.obs_dim = sd["obs_qbn.encoder.0.weight"].shape[1]
+        self.hidden_dim = sd["expert.embed.weight"].shape[0]
+        self.n_actions = sd["expert.head.weight"].shape[0]
+
+    # The MMN, as in mmn.MMN / TorchRNNQ / qbn_fsm.QBN
+
+    def _dense(self, name, x):
+        w, b = self.params[name]
+        return x @ w + b
+
+    def _encode(self, prefix, x):
+        # round(tanh(.)): the ternary quantiser without its straight-through gradient
+        return jnp.round(jnp.tanh(self._dense(f"{prefix}_enc2", jnp.tanh(self._dense(f"{prefix}_enc0", x)))))
+
+    def _decode_hidden(self, code):
+        return jnp.tanh(self._dense("h_dec2", jnp.tanh(self._dense("h_dec0", code))))
+
+    def _decode_obs(self, code):
+        return self._dense("o_dec2", jnp.tanh(self._dense("o_dec0", code)))
+
+    def _gru(self, h, x):
+        """flax GRUCell, as ported in TorchRNNQ.step (the hr/hz biases are zero in gate_h)."""
+        ir, iz, in_ = jnp.split(self._dense("gate_i", jax.nn.relu(self._dense("embed", x))), 3, axis=-1)
+        hr, hz, hn = jnp.split(self._dense("gate_h", h), 3, axis=-1)
+        r, z = jax.nn.sigmoid(ir + hr), jax.nn.sigmoid(iz + hz)
+        n = jnp.tanh(in_ + r * hn)
+        return (1 - z) * n + z * h
+
+    def initial_state(self, n_units: int) -> jax.Array:
+        """Every unit's start state: the code of the expert's all-zero memory. (n_units, latent)"""
+        return self._encode("h", jnp.zeros((n_units, self.hidden_dim)))
+
+    def step(self, state, obs, avail):
+        """One FSM step for every unit. obs (n, obs_dim) in the expert's format (raw observation +
+        one-hot unit id, zeros for dead units); avail (n, n_actions) legal-action mask.
+
+        Returns:
+            tuple: (next state codes, actions): the next state's highest-Q legal action per unit.
+        """
+        symbol = self._encode("o", obs)
+        nxt = self._encode("h", self._gru(self._decode_hidden(state), self._decode_obs(symbol)))
+        q = self._dense("head", self._decode_hidden(nxt))
+        q = jnp.where(avail.astype(bool), q, -1e9)
+        return nxt, jnp.argmax(q, axis=-1).astype(jnp.int32)
+
+
+@dataclass
+class State:
+    state: ...       # the SMAX state
+    fsm_state: ...   # each blue unit's FSM state code, (num_allies, latent)
+
+
+class FSMAllySMAX(MultiAgentEnv):
+    """SMAX in which the FSM plays blue (the ally units) and the agents are red (the enemy units).
+
+    Same interface as HeuristicEnemySMAX with the teams' roles swapped: observations, actions,
+    rewards and dones are the red units', so rewards >= 1 on the last step mean red won. "SMAX" in the
+    class name makes JaxMARL's CTRolloutManager apply its SMAX settings (world_state, avail actions).
+    """
+
+    def __init__(self, fsm: JaxMMNFSM, **env_kwargs):
+        self._env = SMAX(**env_kwargs)
+        self.fsm = fsm
+        self.num_allies = self._env.num_allies
+        self.num_enemies = self._env.num_enemies
+        self.num_agents = self.num_enemies
+        self.ally_agents = [f"ally_{i}" for i in range(self.num_allies)]
+        self.agents = [f"enemy_{i}" for i in range(self.num_enemies)]
+        self.enemy_agents = self.agents
+        self.all_agents = self.ally_agents + self.agents
+        self.observation_spaces = {a: self._env.observation_spaces[a] for a in self.agents}
+        self.action_spaces = {a: self._env.action_spaces[a] for a in self.agents}
+
+        # The FSM reads what its expert read in training: the observation plus a one-hot id
+        expected = self._env.observation_spaces[self.ally_agents[0]].shape[0] + self.num_allies
+        if fsm.obs_dim != expected or fsm.n_actions != self._env.action_spaces[self.ally_agents[0]].n:
+            raise ValueError(
+                f"The FSM {fsm.path} expects observations of size {fsm.obs_dim} and {fsm.n_actions} "
+                f"actions, but blue's are {expected} and {self._env.action_spaces[self.ally_agents[0]].n} "
+                "on this map. Use the map (and ENV_KWARGS) the FSM was extracted on."
+            )
+        self._ally_ids = jnp.eye(self.num_allies)
+
+    def __getattr__(self, name: str):
+        return getattr(self._env, name)
+
+    def _red_obs(self, obs):
+        out = {a: obs[a] for a in self.agents}
+        out["world_state"] = obs["world_state"]
+        return out
+
+    @partial(jax.jit, static_argnums=(0,))
+    def reset(self, key):
+        obs, state = self._env.reset(key)
+        return self._red_obs(obs), State(state=state, fsm_state=self.fsm.initial_state(self.num_allies))
+
+    def blue_actions(self, state: State):
+        """The FSM's step for the blue units in this state: (next FSM states, actions)."""
+        smax_state = state.state
+        obs = self._env.get_obs(smax_state)
+        avail = self._env.get_avail_actions(smax_state)
+        x = jnp.stack([obs[a].ravel() for a in self.ally_agents])
+        x = jnp.concatenate([x, self._ally_ids], axis=-1)
+        # As CTRolloutManager did for the expert: dead units observe zeros
+        x = jnp.where(smax_state.unit_alive[: self.num_allies, None], x, 0.0)
+        return self.fsm.step(state.fsm_state, x, jnp.stack([avail[a] for a in self.ally_agents]))
+
+    @partial(jax.jit, static_argnums=(0,))
+    def step_env(self, key, state: State, actions):
+        fsm_state, blue = self.blue_actions(state)
+        red = jnp.array([actions[a] for a in self.agents]).astype(jnp.int32)
+        movement, attack = self._env._decode_discrete_actions(jnp.concatenate([blue, red]))
+        obs, smax_state, rewards, dones, infos = self._env.step_env_no_decode(
+            key, state.state, (movement, attack)
+        )
+        red_dones = {a: dones[a] for a in self.agents}
+        red_dones["__all__"] = dones["__all__"]
+        return (
+            self._red_obs(obs),
+            State(state=smax_state, fsm_state=fsm_state),
+            {a: rewards[a] for a in self.agents},
+            red_dones,
+            infos,
+        )
+
+    @partial(jax.jit, static_argnums=(0,))
+    def get_avail_actions(self, state: State):
+        avail = self._env.get_avail_actions(state.state)
+        return {a: avail[a] for a in self.agents}
+
+    def get_obs(self, state: State):
+        obs = self._env.get_obs(state.state)
+        return {a: obs[a] for a in self.agents}
+
+    def get_world_state(self, state: State):
+        return self._env.get_world_state(state.state)
+
+    def is_terminal(self, state: State):
+        return self._env.is_terminal(state.state)

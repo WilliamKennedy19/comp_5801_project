@@ -19,7 +19,7 @@ class FSMDistillationConfiguration(BaseSettings):
     )
 
     # Expert to clone: selects blue_team_policy/results/demos/<ALG>_<MAP_NAME>_demos.npz,
-    # saved by simulation/simulation.py. Unset means use .ally_env's ALG and .sim_env's MAP_NAME,
+    # saved by simulation/simulation.py. Unset means use .blue_env's ALG and .sim_env's MAP_NAME,
     # so both steps follow the same expert.
     ALG: str | None = None
     MAP_NAME: str | None = None

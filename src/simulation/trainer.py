@@ -10,18 +10,20 @@ from simulation.utils import LEARNING_MODULES, PARAM_GETTERS, log_metrics, save_
 
 
 class Trainer:
-    """Trains the ally team's policy with the algorithm in its configuration.
+    """Trains the learning team's policy (simulation.learner: blue, or red with TRAIN_TEAM=red_team)
+    with the algorithm in its configuration.
 
     The JaxMARL trainers build and jit their own training loop, so this only needs the
     simulation for its environment, seed and settings (simulation.make_env(),
-    simulation.train_config()) and for which algorithm to run (simulation.ally.model_config.ALG).
+    simulation.train_config()) and for which algorithm to run (simulation.learner.model_config.ALG).
     """
 
     def __init__(self, simulation):
         self.simulation = simulation
 
     def train(self) -> tuple[dict, list[dict]]:
-        """Train the ally with its ALG against the heuristic enemy, printing win_rate per update.
+        """Train the learner with its ALG against the other team (the heuristic red team, or the blue
+        FSM), printing win_rate per update.
 
         win_rate is IPPO's training win rate, or for the Q-learning algorithms their greedy test win
         rate (refreshed every TEST_INTERVAL); train_win_rate is the win rate while exploring.
@@ -29,7 +31,7 @@ class Trainer:
         Returns:
             tuple: (trained agent network params, list of per-update metrics).
         """
-        alg = self.simulation.ally.model_config.ALG
+        alg = self.simulation.learner.model_config.ALG
         cfg = self.simulation.train_config()
         history = []
 
