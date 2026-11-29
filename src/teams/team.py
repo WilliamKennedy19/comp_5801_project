@@ -3,7 +3,7 @@ from jaxmarl.wrappers.baselines import load_params
 import run_dirs
 from policy.policy import Policy, make_policy
 from simulation.utils import match_network_sizes
-from teams.teams_config.team_config import AllyConfiguration, EnemyConfiguration, TeamConfiguration
+from teams.teams_config.team_config import BlueTeamConfiguration, RedTeamConfiguration, TeamConfiguration
 
 
 class Team:
@@ -14,6 +14,7 @@ class Team:
     def __init__(self, model_config: TeamConfiguration | None = None):
         self.model_config = model_config or self.config_class()
         self.policy: Policy | None = None
+        self.run_dir = None  # the run whose weights load_policy loaded
 
     @property
     def is_learned(self) -> bool:
@@ -38,7 +39,7 @@ class Team:
         return [a for a in names if a.startswith(prefix)]
 
     def load_policy(self, env, policy_cfg: dict, map_name: str, run_id: str | None = None,
-                    greedy: bool = True, fsm=None) -> Policy:
+                    greedy: bool = True, fsm=None, alg_dir: str | None = None) -> Policy:
         """Build the policy that controls this team, as chosen by model_config.ALG, and set self.policy.
 
         For a trained network (ippo, iql, vdn, qmix, pqn_vdn, transf_qmix, shaq), loads the weights
@@ -54,6 +55,8 @@ class Team:
             run_id: which training run to load; None for the newest one with trained weights.
             greedy: take the most likely action instead of sampling (only IPPO samples).
             fsm: the FSM controller, when ALG is "fsm".
+            alg_dir: the folder under output/<map_name>/ holding the runs; default ALG
+                (red_<ALG> for a red team trained against the blue FSM).
         """
         alg = self.model_config.ALG
         if alg == "heuristic":
@@ -64,20 +67,23 @@ class Team:
             self.policy = make_policy("fsm", None, env, fsm)
             return self.policy
 
-        run_dir = run_dirs.find_run(map_name, alg, run_id)
+        alg_dir = alg_dir or alg
+        run_dir = run_dirs.find_run(map_name, alg_dir, run_id)
         if run_dir is None or not (run_dir / run_dirs.WEIGHTS).exists():
             raise FileNotFoundError(
-                f"No trained weights for {alg} on {map_name} in {run_dirs.OUTPUT_DIR / map_name / alg}"
+                f"No trained weights for {alg} on {map_name} in {run_dirs.OUTPUT_DIR / map_name / alg_dir}"
             )
+        self.run_dir = run_dir
+        print(f"{self.model_config.TEAM}: {alg} weights from {run_dir}")
         params = load_params(run_dir / run_dirs.WEIGHTS)
         cfg = match_network_sizes({**policy_cfg, "ALG": alg}, params)
         self.policy = make_policy(alg, cfg, env, params, greedy, self.team_agents(env))
         return self.policy
 
 
-class Enemy(Team):
-    config_class = EnemyConfiguration
+class RedTeam(Team):
+    config_class = RedTeamConfiguration
 
 
-class Ally(Team):
-    config_class = AllyConfiguration
+class BlueTeam(Team):
+    config_class = BlueTeamConfiguration

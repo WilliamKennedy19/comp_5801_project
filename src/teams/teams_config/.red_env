@@ -1,0 +1,28 @@
+# Red team settings (SMAX's "enemy" units): which policy controls red. This file is always red,
+# whichever team learns (TRAIN_TEAM in .sim_env). The policy's own parameters (hyperparameters,
+# network sizes, training budget) are in ../../policy/policy_config/envs/, the environment, map,
+# seed and evaluation settings in ../../simulation/simulation_config/.sim_env, and blue's in .blue_env.
+
+# Which side of the battle this team plays.
+TEAM=red_team
+
+# Policy that controls the team:
+#   heuristic    the environment's built-in enemy (HeuristicEnemySMAX); nothing is loaded
+#   ippo | iql | vdn | qmix | pqn_vdn | shaq   a trained network, from the newest run with
+#                weights for this map (or RUN_ID below). Played on the two-team SMAX env
+#   fsm          an extracted FSM or tree, passed to Simulation(enemy_fsm=...)
+# transf_qmix is not supported in two-team play yet.
+# With TRAIN_TEAM=red_team in .sim_env this is the algorithm red learns (iql, vdn or qmix),
+# with the hyperparameters in ../../policy/policy_config/envs/.<ALG>_env
+ALG=vdn
+
+# Which trained run to load (output/<MAP_NAME>/<ALG>/<RUN_ID>); unset = the newest with weights.
+# RUN_ID=
+
+# The folder under output/<MAP_NAME>/ that RUN_ID is looked up in; unset = ALG (blue experts
+# playing red). red_vdn = the VDN networks trained as red against the blue FSM (TRAIN_TEAM=red_team).
+# RUN_FOLDER=red_vdn
+
+# Algorithm whose observation format the policy expects; unset = ALG. Set it for fsm
+# (e.g. OBS_ALG=vdn when the FSM was distilled from a VDN expert).
+# OBS_ALG=
