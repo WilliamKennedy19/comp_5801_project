@@ -40,5 +40,8 @@ src/blue_team_policy/results
 *.npz
 *.safetensors
 
+# Documentation figures are committed despite the image rules above
+!src/fsm_distillation/figures/*.png
+
 # Local secrets
 .env
