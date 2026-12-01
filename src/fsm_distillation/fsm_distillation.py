@@ -13,9 +13,9 @@ METHOD selects the student (config/fsm_distill/.fsm_env):
   qbn     finite-state machine extracted from the expert's recurrent memory with quantised
           bottleneck networks (Koul et al., 2019; qbn_fsm.py)
 
-The expert is the blue team's ALG (teams/teams_config/.blue_env) on MAP_NAME, from the run RUN_ID
-(simulation/simulation_config/.sim_env), else the newest run with trained weights: the same run
-simulation.py evaluates. ALG / MAP_NAME in .fsm_env override them.
+The expert is the run folder EXPERT_RUN in .fsm_env (output/<MAP>/<ALG>/<run_id>), else the newest
+blue run with weights and demos. Its map, algorithm and environment come from that folder and its
+run.json, so this script reads no other module's env files (.sim_env, .blue_env, .red_env).
 
 imitation's DAggerTrainer needs a single-agent gymnasium env, so the DAgger rounds are run here on
 top of Simulation's episode runner, reusing imitation's bc.BC and LinearBetaSchedule.
@@ -45,14 +45,9 @@ import torch as th
 from config.fsm_distill.fsm_distill_config import FSMDistillationConfiguration
 from imitation.algorithms import bc, dagger
 from imitation.data import types
-from simulation.simulation_config.simulation_config import SimulationConfiguration
 from stable_baselines3.common.policies import ActorCriticPolicy
-from teams.teams_config.team_config import BlueTeamConfiguration, RedTeamConfiguration
 
-# Demos and students live in the expert's run folder (output/<MAP>/<ALG>/<run_id>/{eval,students});
-# these older locations are only used for demos saved before run folders existed
-DEMOS_DIR = run_dirs.LEGACY_DEMOS_DIR
-STUDENT_DIR = Path(__file__).resolve().parent / "results" / "models"
+# Demos and students live in the expert's run folder (output/<MAP>/<ALG>/<run_id>/{eval,students})
 
 # Per-row arrays in the demos; the rest (episode_won, feature_names, action_names) are per-file
 ROW_KEYS = ("obs", "avail", "acts", "episode", "hidden", "agent", "step")
@@ -88,33 +83,58 @@ def log_history(phase: str, offset: int = 0):
     return on_epoch
 
 
-def resolve_expert(cfg: FSMDistillationConfiguration) -> FSMDistillationConfiguration:
-    """Fill in ALG from .blue_env and MAP_NAME from .sim_env when .fsm_env leaves them unset."""
-    alg = cfg.ALG or BlueTeamConfiguration().ALG
+def resolve_expert(cfg: FSMDistillationConfiguration, expert_run: Path | str | None = None
+                   ) -> FSMDistillationConfiguration:
+    """Choose the expert run and fill in ALG and MAP_NAME from it.
+
+    Args:
+        cfg: the .fsm_env settings.
+        expert_run: a run folder that overrides EXPERT_RUN (pipeline.py passes the run it just
+            trained).
+
+    Returns:
+        cfg with EXPERT_RUN set to the run folder (relative to src/ when inside it), and ALG and
+        MAP_NAME set from the folder's place in output/<MAP>/<ALG>/<run_id>.
+    """
+    chosen = expert_run or cfg.EXPERT_RUN
+    if chosen:
+        run_dir = run_dirs.resolve_run_path(chosen)
+    else:
+        run_dir = run_dirs.newest_expert_run()
+        if run_dir is None:
+            sys.exit(f"No blue run with trained weights and demos in {run_dirs.OUTPUT_DIR}. Train and "
+                     "evaluate one with simulation/simulation.py, or set EXPERT_RUN in .fsm_env.")
+    if not run_dir.is_dir():
+        sys.exit(f"EXPERT_RUN {chosen}: no such run folder ({run_dir}).")
+    try:
+        map_name, alg, _ = run_dir.relative_to(run_dirs.OUTPUT_DIR).parts
+    except ValueError:
+        sys.exit(f"EXPERT_RUN {chosen} is not a run folder output/<MAP>/<ALG>/<run_id> in {run_dirs.OUTPUT_DIR}.")
+
+    info = run_dirs.read_run_json(run_dir)
+    recorded = info.get("config", {})
+    if alg.startswith("red_") or info.get("team") == "red_team":
+        sys.exit(f"{run_dir} is a red-team run. Distillation needs a blue expert (output/<MAP>/<ALG>/<run_id>).")
     if alg in ("fsm", "heuristic"):
-        sys.exit(f".blue_env has ALG={alg}, which is not a trained expert to distil. Set ALG (and "
-                 "MAP_NAME) in .fsm_env to choose the expert.")
-    return cfg.model_copy(update={"ALG": alg, "MAP_NAME": cfg.MAP_NAME or SimulationConfiguration().MAP_NAME})
+        sys.exit(f"{run_dir}: ALG={alg} is not a trained expert to distil.")
+    for key, value in (("MAP_NAME", map_name), ("ALG", alg)):
+        if recorded.get(key) not in (None, value):
+            sys.exit(f"{run_dir} is in the folder for {key}={value}, but its run.json records {recorded[key]}.")
+    return cfg.model_copy(update={"EXPERT_RUN": run_dirs.display_path(run_dir), "ALG": alg, "MAP_NAME": map_name})
 
 
-def expert_run_dir(cfg: FSMDistillationConfiguration) -> Path | None:
-    """The expert's run folder (output/<MAP>/<ALG>/<run_id>): RUN_ID from .sim_env, else the
-    newest run with trained weights. This is the run simulation.py evaluates and the expert
-    DAgger uses, so demos, expert and student replays all belong to the same run."""
-    return run_dirs.find_run(cfg.MAP_NAME, cfg.ALG, SimulationConfiguration().RUN_ID)
+def expert_run_dir(cfg: FSMDistillationConfiguration) -> Path:
+    """The expert's run folder (cfg must have been through resolve_expert). Its demos, weights
+    and students all belong to this one run."""
+    return run_dirs.resolve_run_path(cfg.EXPERT_RUN)
 
 
 def load_demos(cfg: FSMDistillationConfiguration) -> dict[str, np.ndarray]:
-    """Load the expert's demonstrations saved by simulation.py's evaluation."""
-    if cfg.DEMOS_PATH:
-        path = Path(cfg.DEMOS_PATH)
-    elif (run_dir := expert_run_dir(cfg)) is not None:
-        path = run_dir / run_dirs.DEMOS
-    else:  # demos saved before run folders existed
-        path = DEMOS_DIR / f"{cfg.ALG}_{cfg.MAP_NAME}_demos.npz"
+    """Load the expert's demonstrations, <EXPERT_RUN>/eval/demos.npz, saved by simulation.py's evaluation."""
+    path = expert_run_dir(cfg) / run_dirs.DEMOS
     if not path.exists():
-        sys.exit(f"No demonstrations at {path}. Save them first with simulation/simulation.py "
-                 "(EVALUATE=True, SAVE_DEMOS=True).")
+        sys.exit(f"No demonstrations at {path}. Save them first with simulation/simulation.py on that "
+                 "run (TRAIN=False, EVALUATE=True, SAVE_DEMOS=True, RUN_ID in .sim_env).")
     with np.load(path) as f:
         demos = {k: f[k] for k in f.files}
     print(f"Loaded {len(demos['acts'])} expert (obs, action) pairs from {path}")
@@ -285,7 +305,11 @@ def train_bc(cfg: FSMDistillationConfiguration, train_demos: dict, val_demos: di
 
 def make_expert_runner(cfg: FSMDistillationConfiguration):
     """The trained expert's episode runner: Simulation.make_episode_runner on the expert's run,
-    always against the heuristic red team (whatever .red_env says) and acting greedily.
+    always against the heuristic red team and acting greedily.
+
+    Everything the simulation needs is passed in explicitly: the environment (ENV_NAME,
+    ENV_KWARGS) and the expert's policy settings come from the run's run.json, so the
+    simulation and team env files are not read.
 
     Imported here rather than at the top so METHOD=bc never loads JAX or the SMAX env.
 
@@ -294,16 +318,27 @@ def make_expert_runner(cfg: FSMDistillationConfiguration):
             -> (state_seq, won, blue_return, demos).
     """
     from simulation.simulation import Simulation
+    from simulation.simulation_config.simulation_config import SimulationConfiguration
     from teams.team import BlueTeam, RedTeam
+    from teams.teams_config.team_config import BlueTeamConfiguration, RedTeamConfiguration
 
+    run_dir = expert_run_dir(cfg)
+    if not (run_dir / run_dirs.WEIGHTS).exists():
+        sys.exit(f"No trained weights at {run_dir / run_dirs.WEIGHTS}.")
+    recorded = run_dirs.read_run_json(run_dir).get("config", {})
+    env_settings = {k: recorded[k] for k in ("ENV_NAME", "ENV_KWARGS") if k in recorded}
+    # _env_file=None: only the values given here and the class defaults, no env files
     sim = Simulation(
-        SimulationConfiguration(MAP_NAME=cfg.MAP_NAME, TRAIN_TEAM="blue_team"),
-        blue=BlueTeam(BlueTeamConfiguration(ALG=cfg.ALG)),
-        red=RedTeam(RedTeamConfiguration(ALG="heuristic")),
+        SimulationConfiguration(_env_file=None, MAP_NAME=cfg.MAP_NAME, TRAIN=False, TRAIN_TEAM="blue_team",
+                                RUN_ID=run_dir.name, SEED=cfg.SEED, **env_settings),
+        blue=BlueTeam(BlueTeamConfiguration(_env_file=None, ALG=cfg.ALG)),
+        red=RedTeam(RedTeamConfiguration(_env_file=None, ALG="heuristic")),
     )
-    run_dir = sim.resolve_run()
     env = sim.make_env()
-    policy = sim.blue.load_policy(env, sim.train_config(), cfg.MAP_NAME, run_id=run_dir.name, greedy=True)
+    # The settings the expert was trained with; layer sizes are taken from the weights either way.
+    # Runs imported from before run.json recorded them fall back to the policy module's defaults.
+    policy_cfg = {**sim.train_config(), **recorded}
+    policy = sim.blue.load_policy(env, policy_cfg, cfg.MAP_NAME, run_id=run_dir.name, greedy=True)
     print(f"Expert: {run_dir / run_dirs.WEIGHTS}")
     return env, sim.make_episode_runner(env, policy)
 
@@ -475,7 +510,7 @@ def run_qbn_fsm(cfg: FSMDistillationConfiguration, demos: dict, train: dict, val
         import mmn as m
 
         run_dir = expert_run_dir(cfg)
-        if cfg.ALG not in m.RNN_Q_ALGS or run_dir is None:
+        if cfg.ALG not in m.RNN_Q_ALGS or not (run_dir / run_dirs.WEIGHTS).exists():
             sys.exit(f"QBN_MMN and QBN_Q_TEMPERATURE need the trained weights of an {'/'.join(m.RNN_Q_ALGS)} "
                      f"expert in a run folder (got ALG={cfg.ALG}, run {run_dir}). Set QBN_MMN=False and "
                      f"QBN_Q_TEMPERATURE=0 for the table method with hard action labels.")
@@ -649,7 +684,7 @@ def run_mmn(cfg: FSMDistillationConfiguration, mmn, train_seqs: dict, val_seqs: 
         RESULTS["history"].append({"phase": "finetune", "epoch": 0, **start})
         m.finetune(mmn, train_seqs, val_seqs, cfg.QBN_FINETUNE_EPOCHS, cfg.QBN_FINETUNE_BATCH_SIZE,
                    cfg.QBN_FINETUNE_LR, on_epoch=log_history("finetune"),
-                   temperature=cfg.QBN_Q_TEMPERATURE)
+                   temperature=cfg.QBN_Q_TEMPERATURE, max_grad_norm=cfg.QBN_MAX_GRAD_NORM)
     mmn.eval()
 
     # 2b. DAgger: the MMN plays, the expert labels what it reaches, and it is fine-tuned on all of it.
@@ -753,6 +788,11 @@ def run_qbn_dagger(cfg: FSMDistillationConfiguration, mmn, train: dict, train_se
 
     Records one row per round in RESULTS["qbn_dagger"] (round 0 = before DAgger).
 
+    With QBN_DAGGER_KEEP_BEST (and QBN_DAGGER_EVAL_EPISODES > 0), the MMN of the round with the
+    highest alone win rate (ties: the lower validation Q regret, else accuracy) is restored at
+    the end, so the FSM is extracted from it rather than from whatever the last round left.
+    The round is recorded in RESULTS["final"]["qbn_dagger_best_round"].
+
     Returns:
         tuple: (runner, aggregated training sequences, the episode of each of their trajectories).
     """
@@ -780,8 +820,29 @@ def run_qbn_dagger(cfg: FSMDistillationConfiguration, mmn, train: dict, train_se
              **m.val_metrics(mmn, val_seqs), "alone_win_rate": alone_win_rate()}
     RESULTS["qbn_dagger"] = [first]
     save_metrics()
+
+    keep_best = cfg.QBN_DAGGER_KEEP_BEST and cfg.QBN_DAGGER_EVAL_EPISODES > 0
+    best = {"score": None, "round": 0, "weights": None}
+
+    def consider(row: dict):
+        """Remember the MMN's weights if this round beats the best so far."""
+        if not keep_best:
+            return
+        # Higher win rate first; then lower Q regret (or higher accuracy without expert Q-values)
+        tiebreak = -row["val_q_regret"] if "val_q_regret" in row else row.get("val_mmn_accuracy", 0.0)
+        score = (row["alone_win_rate"], tiebreak)
+        if best["score"] is None or score > best["score"]:
+            best.update(score=score, round=row["round"],
+                        weights={k: v.detach().clone() for k, v in mmn.state_dict().items()})
+
+    consider(first)
     print(f"QBN DAgger round 0 | val MMN accuracy {first['val_mmn_accuracy']:.3f}"
           + (f" | alone win_rate {first['alone_win_rate']:.3f}" if first["alone_win_rate"] is not None else ""))
+
+    # One optimiser for all rounds: a new Adam each round moves nearly every weight by about the
+    # learning rate in its first steps, which is what made rounds swing (and once diverge to NaN)
+    dagger_lr = cfg.QBN_DAGGER_LR or cfg.QBN_FINETUNE_LR
+    optimiser = th.optim.Adam(mmn.parameters(), lr=dagger_lr)
 
     key = jax.random.PRNGKey(cfg.SEED + 2)
     for round_num in range(1, cfg.QBN_DAGGER_ROUNDS + 1):
@@ -805,7 +866,8 @@ def run_qbn_dagger(cfg: FSMDistillationConfiguration, mmn, train: dict, train_se
         if expert_q is not None:
             expert_q.attach(train_seqs)
         fit = m.finetune(mmn, train_seqs, val_seqs, cfg.QBN_DAGGER_EPOCHS_PER_ROUND,
-                         cfg.QBN_FINETUNE_BATCH_SIZE, cfg.QBN_FINETUNE_LR,
+                         cfg.QBN_FINETUNE_BATCH_SIZE, dagger_lr, optimiser=optimiser,
+                         max_grad_norm=cfg.QBN_MAX_GRAD_NORM,
                          prefix=f"QBN DAgger round {round_num} fine-tune",
                          on_epoch=log_history("qbn_dagger_finetune",
                                               offset=(round_num - 1) * cfg.QBN_DAGGER_EPOCHS_PER_ROUND),
@@ -816,6 +878,7 @@ def run_qbn_dagger(cfg: FSMDistillationConfiguration, mmn, train: dict, train_se
                "rows": int(len(data["acts"])), "new_rows": int(len(new["acts"])), **stats, **fit,
                "alone_win_rate": alone_win_rate()}
         RESULTS["qbn_dagger"].append(row)
+        consider(row)
         save_metrics()
         print(f"QBN DAgger round {round_num:3d} | beta {beta:.2f} | rollout win_rate {rollout_win_rate:.3f} "
               f"| on-policy accuracy {stats['on_policy_accuracy']:.3f} "
@@ -823,6 +886,17 @@ def run_qbn_dagger(cfg: FSMDistillationConfiguration, mmn, train: dict, train_se
               + f"| states {stats['states_visited']} "
               f"| symbols {stats['symbols_visited']} | val MMN accuracy {fit.get('val_mmn_accuracy', float('nan')):.3f}"
               + (f" | alone win_rate {row['alone_win_rate']:.3f}" if row["alone_win_rate"] is not None else ""))
+
+    if keep_best:
+        last_round = RESULTS["qbn_dagger"][-1]["round"]
+        if best["round"] != last_round:
+            mmn.load_state_dict(best["weights"])
+            mmn.eval()
+        RESULTS["final"]["qbn_dagger_best_round"] = best["round"]
+        RESULTS["final"]["qbn_dagger_best_alone_win_rate"] = best["score"][0]
+        save_metrics()
+        print(f"QBN DAgger: keeping the MMN from round {best['round']} (alone win_rate "
+              f"{best['score'][0]:.3f})" + ("" if best["round"] != last_round else ", the last round"))
 
     return (env, run_episode), train_seqs, data["episode"][train_seqs["rows"][:, 0]]
 
@@ -909,22 +983,20 @@ def save_fsm(cfg, stem: Path, start: int, table: dict, visits: dict, action_coun
 # ---------------------------------------------------------------------------
 
 
-def run_fsm_distillation():
-    cfg = resolve_expert(fsm_distill_config)
-    print(f"Method: {cfg.METHOD}, expert: {cfg.ALG} on {cfg.MAP_NAME}")
+def run_fsm_distillation(expert_run: Path | str | None = None):
+    """Distil the expert run (expert_run, else EXPERT_RUN in .fsm_env, else the newest blue run
+    with weights and demos) into the student chosen by METHOD."""
+    cfg = resolve_expert(fsm_distill_config, expert_run)
+    print(f"Method: {cfg.METHOD}, expert: {cfg.ALG} on {cfg.MAP_NAME} ({cfg.EXPERT_RUN})")
     th.manual_seed(cfg.SEED)
 
     demos = load_demos(cfg)
     train_demos, val_demos = split_demos(demos, cfg.VAL_FRACTION, np.random.default_rng(cfg.SEED))
 
     # Save into the expert's run (<run>/students/), next to the demos and expert it came from.
-    # Only demos from before run folders existed have no run; those students go to STUDENT_DIR.
-    run_dir = expert_run_dir(cfg)
-    # Each distillation gets its own <METHOD>_<timestamp>[_<STUDENT_LABEL>]/ folder, so none overwrites
-    # another.
-    student_dir = run_dirs.create_student_directory(
-        run_dir / "students" if run_dir is not None else STUDENT_DIR, cfg.METHOD, cfg.STUDENT_LABEL
-    )
+    # Each distillation gets its own <METHOD>_<timestamp>[_<STUDENT_LABEL>]/ folder, so none
+    # overwrites another.
+    student_dir = run_dirs.create_student_directory(expert_run_dir(cfg) / "students", cfg.METHOD, cfg.STUDENT_LABEL)
     stem = student_dir / f"{cfg.METHOD}_{cfg.ALG}_{cfg.MAP_NAME}"
     print(f"Saving the student to {student_dir}")
     # Metrics are written after every epoch / round from here on, and once more at the end

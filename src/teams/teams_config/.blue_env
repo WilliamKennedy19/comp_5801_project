@@ -18,17 +18,16 @@ TEAM=blue_team
 #                (TRAIN_TEAM=red_team in .sim_env)
 # With TRAIN_TEAM=red_team, blue is red's opponent: fsm (red trains or is evaluated against the
 # FSM) or a trained network such as vdn (red is evaluated against it; RUN_ID below; TRAIN=False)
-ALG=vdn
+ALG=qmix
 
 # Blue's trained run when it is a network playing red's opponent (output/<MAP_NAME>/<ALG>/<RUN_ID>;
 # unset = newest). Ignored when ALG=fsm.
-# This one is the expert the qbn-1-2 FSM was distilled from.
-RUN_ID=20261119-202654_baseline
+RUN_ID=20261126-185017_baseline
 
 # ALG=fsm: the FSM's student folder (or its _qbn.pt), relative to src/. Must be an MMN FSM
 # (QBN_MMN=True) extracted on the same map. This one: qbn-1-2 of 20 Nov 2026 20:18:53, from the
 # VDN expert on 3m (run 20261119-202654_baseline); 0.76 win rate against the heuristic.
-FSM_PATH=output/3m/vdn/20261119-202654_baseline/students/qbn_20261120-201853_qbn-1-2
+FSM_PATH=output/3m/qmix/20261126-185017_baseline/students/qbn_20261126-192414_qbn-1-2
 
 # The expert the FSM was distilled from (for reference; its observation format)
 OBS_ALG=vdn

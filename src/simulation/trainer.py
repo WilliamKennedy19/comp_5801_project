@@ -6,6 +6,7 @@ from baselines.IPPO.ippo_rnn_smax import make_train
 from jaxmarl.wrappers.baselines import SMAXLogWrapper, save_params
 
 import run_dirs
+from simulation.fsm_ally_env import FSMAllySMAX, RedWinLogWrapper
 from simulation.utils import LEARNING_MODULES, PARAM_GETTERS, log_metrics, save_metrics
 
 
@@ -48,7 +49,10 @@ class Trainer:
             if alg == "ippo":
                 train_fn = make_train(train_cfg)
             else:
-                env = SMAXLogWrapper(self.simulation.make_env())
+                env = self.simulation.make_env(train=True)
+                # Against the blue FSM, wins come from the units left alive, since approach
+                # shaping changes the rewards SMAXLogWrapper would infer them from
+                env = RedWinLogWrapper(env) if isinstance(env, FSMAllySMAX) else SMAXLogWrapper(env)
                 train_fn = LEARNING_MODULES[alg].make_train(train_cfg, env)
             output = jax.jit(train_fn)(jax.random.PRNGKey(cfg["SEED"]))
             jax.block_until_ready(output)

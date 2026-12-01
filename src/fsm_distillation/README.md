@@ -30,7 +30,7 @@ python src/simulation/simulation.py
 python src/fsm_distillation/fsm_distillation.py
 ```
 
-**Which run.** Distillation uses the expert's run folder `src/output/<MAP_NAME>/<ALG>/<run_id>/`. That is `RUN_ID` from `.sim_env`, or by default the newest run with trained weights. It reads that run's `eval/demos.npz` and expert weights, and saves each distillation into a new folder of its own, `students/<METHOD>_<YYYYMMDD-HHMMSS>[_<STUDENT_LABEL>]/` (e.g. `students/qbn_20261120-101500_h4_o5/`), so nothing is overwritten:
+**Which run.** Distillation uses the expert run named by `EXPERT_RUN` in `.fsm_env` (e.g. `output/3m/vdn/20261113-122905_baseline`, relative to `src/`). If it's unset, the newest blue run with both weights and demos is used, whatever its map or algorithm. The map and algorithm come from the folder, and the environment and network settings from its `run.json`, so `.sim_env`, `.blue_env` and `.red_env` have no effect on distillation. It reads that run's `eval/demos.npz` and expert weights, and saves each distillation into a new folder of its own, `students/<METHOD>_<YYYYMMDD-HHMMSS>[_<STUDENT_LABEL>]/` (e.g. `students/qbn_20261120-101500_h4_o5/`), so nothing is overwritten:
 
 | File | Method |
 |---|---|
@@ -189,8 +189,7 @@ Student alone: win_rate 0.700 over 20 episodes
 
 | Setting | Current | Default | Meaning |
 |---|---|---|---|
-| `ALG` / `MAP_NAME` | unset | unset | Expert to clone. Unset uses `ALG` from `.blue_env` and `MAP_NAME` from `.sim_env`. |
-| `DEMOS_PATH` | unset | unset | Explicit demos file; overrides `ALG`/`MAP_NAME`. |
+| `EXPERT_RUN` | `output/3m/vdn/20261113-122905_baseline` | unset | The expert's run folder, relative to `src/` (`src/output/...` and absolute paths also work). Its demos, weights and `run.json` are used, and students are saved in its `students/`. Unset = the newest blue run with weights and demos. |
 | `BC_HIDDEN_SIZES` | [128, 128] | [64, 64] | Student hidden layers. Bigger fits the expert more closely but is harder to turn into an FSM. |
 | `BC_EPOCHS` | 300 | 100 | Passes over the demos in the initial BC phase. |
 | `BC_BATCH_SIZE` | 512 | 256 | Rows per gradient step. |
@@ -215,6 +214,8 @@ Student alone: win_rate 0.700 over 20 episodes
 | `QBN_Q_TEMPERATURE` | 0.3 | 0.0 | `qbn`: Q-weighted action loss for the action head and MMN fine-tuning (see below); 0 = plain cross-entropy. Needs an IQL/VDN/QMIX expert. |
 | `QBN_MMN` | True | True | `qbn`: build the FSM from a Moore machine network (section 8.1); False = the table method. |
 | `QBN_FINETUNE_EPOCHS` / `QBN_FINETUNE_BATCH_SIZE` / `QBN_FINETUNE_LR` | 20 / 128 / 0.0001 | same | `qbn` with `QBN_MMN`: fine-tuning (batch = trajectories); 0 epochs = skip. |
+| `QBN_MAX_GRAD_NORM` | 1.0 | 1.0 | `qbn`: gradient clipping for MMN fine-tuning; 0 = off. Non-finite steps are always skipped. |
+| `QBN_DAGGER_LR` | 0.0001 | unset | `qbn`: QBN DAgger learning rate (unset = `QBN_FINETUNE_LR`), with one optimiser kept across rounds. |
 | `QBN_DAGGER_ROUNDS` / `_EPISODES_PER_ROUND` / `_EPOCHS_PER_ROUND` / `_BETA_RAMPDOWN` / `_EVAL_EPISODES` | 0 / 20 / 5 / 3 / 10 | same | `qbn` with `QBN_MMN`: DAgger for the MMN (section 8.2); 0 rounds = off. |
 | `QBN_MINIMISE` | True | True | `qbn`: merge equivalent states. |
 | `FSM_EVAL_EPISODES` | 20 | 20 | `qbn`: episodes the FSM plays alone (0 = skip). |
@@ -362,7 +363,7 @@ The FSM is then extracted from the demos **plus** the DAgger games, so its table
 
 | Metric | Meaning |
 |---|---|
-| `alone_win_rate` | The MMN playing fully alone after the round, on the same `QBN_DAGGER_EVAL_EPISODES` games every round. Round 0 = before DAgger. The headline curve. |
+| `alone_win_rate` | The MMN playing fully alone after the round, on the same `QBN_DAGGER_EVAL_EPISODES` games every round. Round 0 = before DAgger. The headline curve. With `QBN_DAGGER_KEEP_BEST=True` the FSM is extracted from the round where it is highest (`final.qbn_dagger_best_round`), not from the last round. |
 | `on_policy_accuracy` | Agreement with the expert on *this round's* games, measured **before** training on them. Whether the MMN acts like the expert where it now goes: the core DAgger signal. |
 | `val_mmn_accuracy` | Accuracy on the held-out expert demos after fine-tuning. It should hold steady; a drop means forgetting. |
 | `rollout_win_rate` | Win rate of the mixed expert/MMN games collected (β > 0 means partly expert play). |

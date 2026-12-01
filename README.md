@@ -63,9 +63,9 @@ Settings come from env files read by pydantic-settings, not from command-line fl
 | `src/teams/teams_config/.blue_env` | `simulation.py` | Blue team's `ALG`: `ippo`, `iql`, `vdn`, `qmix`, `pqn_vdn`, `transf_qmix` or `shaq`; or `fsm` with `FSM_PATH` (section 3.1) |
 | `src/teams/teams_config/.red_env` | `simulation.py` | Red team's `ALG`: `heuristic` (SMAX's built-in AI) or a trained algorithm; `RUN_ID` picks which run's weights. With `TRAIN_TEAM=red_team`, the algorithm red learns |
 | `src/policy/policy_config/envs/.<alg>_env` | `simulation.py` | Hyperparameters of each algorithm (`TOTAL_TIMESTEPS`, then prefixed settings: `QL_` for IQL/VDN/QMIX, `PQN_`, `TQMIX_`, `SHAQ_`; IPPO's are unprefixed) |
-| `src/config/fsm_distill/.fsm_env` | `fsm_distillation.py` | `METHOD` (`bc`, `dagger`, `tree`, `qbn`), `STUDENT_LABEL`, and each method's settings |
+| `src/config/fsm_distill/.fsm_env` | `fsm_distillation.py` | `EXPERT_RUN` (the expert's run folder), `METHOD` (`bc`, `dagger`, `tree`, `qbn`), `STUDENT_LABEL`, and each method's settings |
 
-Distillation uses the same expert as `simulation.py`: the blue team's `ALG` from `.blue_env`, on `MAP_NAME` from `.sim_env`, from the run `RUN_ID` (else the newest run with weights). Setting `ALG` / `MAP_NAME` in `.fsm_env` distils a different expert instead. Its DAgger games are always against the heuristic red team, whatever `.red_env` says.
+Distillation reads only `.fsm_env`. Its expert is the run folder `EXPERT_RUN` (e.g. `output/3m/vdn/20261113-122905_baseline`), or the newest blue run with weights and demos if that's unset. The map, algorithm and environment come from that run's folder and `run.json`, so changing `.sim_env` or the team files for a simulation run never changes what gets distilled. Its DAgger games are always against the heuristic red team.
 
 Environment options (`ENV_KWARGS`: `see_enemy_actions`, `walls_cause_death`, `attack_mode`) are nested, so they can't be set in an env file. Edit them in `src/simulation/simulation_config/simulation_config.py`. Changing them changes the observation size, so existing weights will no longer load.
 
@@ -121,7 +121,8 @@ Then run `python src/simulation/simulation.py` as usual.
 - **Requirements.** The FSM must be an MMN FSM (`QBN_MMN=True`) extracted on the same map. Red can learn with `iql`, `vdn` or `qmix`.
 - **Blue stays SMAX's ally side.** SMAX does not mirror movement for its second team, so an FSM trained as the allies would walk the wrong way as red.
 - **Runs go to `src/output/<MAP>/red_<ALG>/`**, separate from blue experts, so distillation never mistakes a red run for one. `win_rate`, returns, `eval/summary.json` and `eval/demos.npz` are all red's. Replays record positions, health and attacks, but not actions, since the viewer labels actions as blue's.
-- **Distillation** can't take its expert from `.blue_env` while it says `ALG=fsm`. Set `ALG` and `MAP_NAME` in `.fsm_env`, or switch back to `TRAIN_TEAM=blue_team`.
+- **Approach shaping (`RED_APPROACH_SHAPING` in `.sim_env`, 0 = off).** An FSM that retreats and waits out of red's sight range (as the 5m_vs_6m FSMs do) is easy to beat once found, but red rarely finds it by random exploration. With shaping on, red's training reward gets the potential-based term γΦ(s′) − Φ(s), with Φ = −value × (mean distance from red to the nearest blue) / map width, and Φ = 0 when the episode ends. Over a game the terms sum to exactly −Φ(s₀), the same for every policy, so which policy is best is unchanged (Ng, Harada & Russell, 1999); it only pulls red towards blue while it learns. Evaluation always plays the unshaped game, and wins are counted from the units left alive rather than from the reward. Training returns include the shaping, so compare runs by win rate, not returns.
+- **Distillation** is unaffected by these settings: it uses the blue run in `EXPERT_RUN` (`.fsm_env`) and refuses `red_*` runs.
 
 ---
 
@@ -155,7 +156,7 @@ policy = ActorCriticPolicy(**saved["data"])
 policy.load_state_dict(saved["state_dict"])
 ```
 
-`python src/pipeline.py` runs `simulation.py` (training and/or evaluation, as `TRAIN` / `EVALUATE` say) and then distillation in one go. With `RUN_ID` unset, it distils the run it just trained.
+`python src/pipeline.py` runs `simulation.py` (training and/or evaluation, as `TRAIN` / `EVALUATE` say) and then distillation in one go. It hands the run it just trained or evaluated straight to distillation, so `EXPERT_RUN` is ignored there. With `TRAIN_TEAM=red_team` it skips distillation.
 
 ---
 

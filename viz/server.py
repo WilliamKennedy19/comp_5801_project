@@ -16,6 +16,7 @@ Set SMAX_VIZ_SRC to read a different copy of src/ (same folder layout).
 
 import csv
 import json
+import math
 import os
 import pickle
 import sys
@@ -24,7 +25,7 @@ from pathlib import Path
 
 import numpy as np
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 HERE = Path(__file__).resolve().parent
@@ -42,7 +43,26 @@ METHODS = ("bc", "dagger", "tree", "qbn")
 ALGS = ("pqn_vdn", "transf_qmix", "ippo", "iql", "vdn", "qmix", "shaq")
 MAX_POINTS = 400  # training curves are thinned to this many points per run
 
-app = FastAPI(title="SMAX pipeline visualizer")
+def finite(x):
+    """x with every NaN / infinity replaced by None, recursively. Training writes NaN when a loss
+    diverges, and Python's json happily stores it, but it isn't valid JSON for the browser."""
+    if isinstance(x, float):
+        return x if math.isfinite(x) else None
+    if isinstance(x, dict):
+        return {k: finite(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [finite(v) for v in x]
+    return x
+
+
+class FiniteJSONResponse(JSONResponse):
+    """JSON responses with NaN / infinity sent as null (shown as gaps or "—" in the viewer)."""
+
+    def render(self, content) -> bytes:
+        return super().render(finite(content))
+
+
+app = FastAPI(title="SMAX pipeline visualizer", default_response_class=FiniteJSONResponse)
 
 
 def split_stem(stem: str) -> tuple[str, str]:

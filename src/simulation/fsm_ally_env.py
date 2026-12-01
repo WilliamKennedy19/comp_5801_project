@@ -26,6 +26,7 @@ import jax.numpy as jnp
 from flax.struct import dataclass
 from jaxmarl.environments.multi_agent_env import MultiAgentEnv
 from jaxmarl.environments.smax.smax_env import SMAX
+from jaxmarl.wrappers.baselines import SMAXLogEnvState, SMAXLogWrapper
 
 import run_dirs
 
@@ -130,13 +131,24 @@ class FSMAllySMAX(MultiAgentEnv):
     """SMAX in which the FSM plays blue (the ally units) and the agents are red (the enemy units).
 
     Same interface as HeuristicEnemySMAX with the teams' roles swapped: observations, actions,
-    rewards and dones are the red units', so rewards >= 1 on the last step mean red won. "SMAX" in the
-    class name makes JaxMARL's CTRolloutManager apply its SMAX settings (world_state, avail actions).
+    rewards and dones are the red units'. "SMAX" in the class name makes JaxMARL's CTRolloutManager
+    apply its SMAX settings (world_state, avail actions). infos["red_won"] says whether red won on
+    this step; use RedWinLogWrapper rather than SMAXLogWrapper, which infers wins from rewards >= 1.
+
+    Approach shaping (shaping > 0, for training only): every red unit's reward gets the
+    potential-based term F = gamma * phi(s') - phi(s), with phi(s) = -shaping * (mean distance from
+    the alive red units to their nearest alive blue unit) / map width, and phi = 0 once the episode
+    ends. Over an episode the terms telescope to -phi(s_0), which depends only on the start, so every
+    policy's return shifts by the same constant: which policy is best is unchanged (Ng, Harada &
+    Russell, 1999), but red is pulled towards blue while it explores. gamma must be the learner's
+    discount factor for this to hold exactly.
     """
 
-    def __init__(self, fsm: JaxMMNFSM, **env_kwargs):
+    def __init__(self, fsm: JaxMMNFSM, shaping: float = 0.0, gamma: float = 0.99, **env_kwargs):
         self._env = SMAX(**env_kwargs)
         self.fsm = fsm
+        self.shaping = float(shaping)
+        self.gamma = float(gamma)
         self.num_allies = self._env.num_allies
         self.num_enemies = self._env.num_enemies
         self.num_agents = self.num_enemies
@@ -181,6 +193,18 @@ class FSMAllySMAX(MultiAgentEnv):
         x = jnp.where(smax_state.unit_alive[: self.num_allies, None], x, 0.0)
         return self.fsm.step(state.fsm_state, x, jnp.stack([avail[a] for a in self.ally_agents]))
 
+    def potential(self, smax_state) -> jax.Array:
+        """phi(s) for the approach shaping: -shaping x mean distance (alive red to nearest alive
+        blue) / map width; 0 when either side has no units left."""
+        nb = self.num_allies
+        pos, alive = smax_state.unit_positions, smax_state.unit_alive
+        blue_alive, red_alive = alive[:nb], alive[nb:]
+        dist = jnp.linalg.norm(pos[nb:, None] - pos[None, :nb], axis=-1)
+        nearest = jnp.where(blue_alive[None], dist, jnp.inf).min(axis=-1)
+        mean = jnp.sum(jnp.where(red_alive, nearest, 0.0)) / jnp.maximum(red_alive.sum(), 1)
+        some = blue_alive.any() & red_alive.any()
+        return jnp.where(some, -self.shaping * mean / self._env.map_width, 0.0)
+
     @partial(jax.jit, static_argnums=(0,))
     def step_env(self, key, state: State, actions):
         fsm_state, blue = self.blue_actions(state)
@@ -189,12 +213,21 @@ class FSMAllySMAX(MultiAgentEnv):
         obs, smax_state, rewards, dones, infos = self._env.step_env_no_decode(
             key, state.state, (movement, attack)
         )
+        done = dones["__all__"]
+        alive = smax_state.unit_alive
+        red_won = done & ~alive[: self.num_allies].any() & alive[self.num_allies :].any()
+        red_rewards = {a: rewards[a] for a in self.agents}
+        if self.shaping:
+            # phi = 0 at the end of the episode, so the terms telescope exactly
+            bonus = self.gamma * jnp.where(done, 0.0, self.potential(smax_state)) - self.potential(state.state)
+            red_rewards = {a: r + bonus for a, r in red_rewards.items()}
         red_dones = {a: dones[a] for a in self.agents}
-        red_dones["__all__"] = dones["__all__"]
+        red_dones["__all__"] = done
+        infos = {**infos, "red_won": jnp.full((self.num_agents,), red_won, dtype=jnp.float32)}
         return (
             self._red_obs(obs),
             State(state=smax_state, fsm_state=fsm_state),
-            {a: rewards[a] for a in self.agents},
+            red_rewards,
             red_dones,
             infos,
         )
@@ -213,3 +246,32 @@ class FSMAllySMAX(MultiAgentEnv):
 
     def is_terminal(self, state: State):
         return self._env.is_terminal(state.state)
+
+
+class RedWinLogWrapper(SMAXLogWrapper):
+    """SMAXLogWrapper for FSMAllySMAX: an episode counts as won when red won it (infos["red_won"],
+    from the units left alive), not when the last reward is >= 1, which shaping can change."""
+
+    @partial(jax.jit, static_argnums=(0,))
+    def step(self, key, state: SMAXLogEnvState, action):
+        obs, env_state, reward, done, info = self._env.step(key, state.env_state, action)
+        ep_done = done["__all__"]
+        new_episode_return = state.episode_returns + self.stack_agent_values(reward)
+        new_episode_length = state.episode_lengths + 1
+        new_won_episode = info["red_won"]
+        state = SMAXLogEnvState(
+            env_state=env_state,
+            won_episode=new_won_episode * (1 - ep_done),
+            episode_returns=new_episode_return * (1 - ep_done),
+            episode_lengths=new_episode_length * (1 - ep_done),
+            returned_episode_returns=state.returned_episode_returns * (1 - ep_done) + new_episode_return * ep_done,
+            returned_episode_lengths=state.returned_episode_lengths * (1 - ep_done) + new_episode_length * ep_done,
+            returned_won_episode=state.returned_won_episode * (1 - ep_done) + new_won_episode * ep_done,
+        )
+        if self.replace_info:
+            info = {}
+        info["returned_episode_returns"] = state.returned_episode_returns
+        info["returned_episode_lengths"] = state.returned_episode_lengths
+        info["returned_won_episode"] = state.returned_won_episode
+        info["returned_episode"] = jnp.full((self._env.num_agents,), ep_done)
+        return obs, state, reward, done, info

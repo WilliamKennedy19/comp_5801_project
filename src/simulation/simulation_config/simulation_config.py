@@ -39,11 +39,15 @@ class SimulationConfiguration(BaseSettings):
     #   red_team   red's ALG (.red_env: iql, vdn or qmix), against blue played by the FSM in .blue_env
     #              (ALG=fsm, FSM_PATH=...); runs in output/<MAP>/red_<ALG>/
     TRAIN_TEAM: Literal["blue_team", "red_team"] = "blue_team"
+    # TRAIN_TEAM=red_team against the blue FSM: potential-based reward for red closing in on blue
+    # while it trains (0 = off). Doesn't change which policy is best, only how fast red finds blue;
+    # evaluation never uses it. See FSMAllySMAX in fsm_ally_env.py
+    RED_APPROACH_SHAPING: float = 0.0
 
     # Output runs: output/<MAP_NAME>/<ALG>/<run_id>/{run.json,train,eval,students} (see run_dirs.py)
     # Optional label appended to a new run's id, e.g. "hidden128"
     RUN_LABEL: str = ""
-    # The run to evaluate or distil; unset = the newest run with trained weights
+    # The run to evaluate; unset = the newest run with trained weights (distillation uses EXPERT_RUN in .fsm_env)
     RUN_ID: str | None = None
 
     # Evaluation

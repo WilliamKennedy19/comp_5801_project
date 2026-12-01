@@ -1,13 +1,11 @@
 # ---------------------------------------------------------------------------
 # Expert to clone
 # ---------------------------------------------------------------------------
-# Selects blue_team_policy/results/demos/<ALG>_<MAP_NAME>_demos.npz, saved by
-# simulation/simulation.py. Leave unset to use ALG from teams/teams_config/.ally_env and
-# MAP_NAME from simulation/simulation_config/.sim_env; set them only to clone a different expert
-# ALG=vdn
-# MAP_NAME=5m_vs_6m
-# Explicit .npz path instead; overrides ALG/MAP_NAME when set
-# DEMOS_PATH=
+# The expert's run folder, relative to src/ (src/output/... from rl_fsm/ and absolute paths
+# also work). Its eval/demos.npz, weights and run.json (map, algorithm, environment) are used,
+# and the students are saved into its students/ folder. Leave unset for the newest blue run that
+# has weights and demos. .sim_env, .blue_env and .red_env don't affect distillation.
+EXPERT_RUN=src/output/3m/iql/20261129-233623_vs-heuristic-1
 
 # ---------------------------------------------------------------------------
 # Student network
@@ -17,11 +15,28 @@
 BC_HIDDEN_SIZES=[128, 128]
 
 # ---------------------------------------------------------------------------
+# Method
+# ---------------------------------------------------------------------------
+# bc:     clone the saved demos only, then play the student alone for BC_EVAL_EPISODES episodes
+# dagger: BC on the saved demos (BC_EPOCHS), then DAGGER_ROUNDS rounds of: the student plays
+#         (mixed with the expert), the expert labels every state the student reaches, and the
+#         student is retrained on all data so far. Fixes BC's drift into states the expert never
+#         visited, but runs the JAX expert and env alongside PyTorch (slower, uses the GPU)
+# tree:   the DAgger loop with a decision-tree student instead of a network; saves readable
+#         if/then rules (route 3, VIPER-style)
+# qbn:    extract a finite-state machine from the expert's GRU memory with quantised
+#         bottleneck networks (route 1, Koul et al. 2019). Needs demos saved with hidden states
+METHOD=qbn
+# Every run is saved to its own folder, <run>/students/<METHOD>_<YYYYMMDD-HHMMSS>[_<STUDENT_LABEL>]/,
+# so nothing is overwritten. Optional label to tell experiments apart, e.g. h4_o5
+STUDENT_LABEL=iql_1_1
+
+# ---------------------------------------------------------------------------
 # BC optimisation
 # ---------------------------------------------------------------------------
 # Passes over the demonstrations
 BC_EPOCHS=300
-# Demonstration rows per gradient step
+# Demonstration rows per gradient step 
 BC_BATCH_SIZE=512
 # Adam learning rate
 BC_LR=0.01
@@ -41,27 +56,10 @@ SEED=0
 BC_EVAL_EPISODES=20
 
 # ---------------------------------------------------------------------------
-# Method
-# ---------------------------------------------------------------------------
-# bc:     clone the saved demos only, then play the student alone for BC_EVAL_EPISODES episodes
-# dagger: BC on the saved demos (BC_EPOCHS), then DAGGER_ROUNDS rounds of: the student plays
-#         (mixed with the expert), the expert labels every state the student reaches, and the
-#         student is retrained on all data so far. Fixes BC's drift into states the expert never
-#         visited, but runs the JAX expert and env alongside PyTorch (slower, uses the GPU)
-# tree:   the DAgger loop with a decision-tree student instead of a network; saves readable
-#         if/then rules (route 3, VIPER-style)
-# qbn:    extract a finite-state machine from the expert's GRU memory with quantised
-#         bottleneck networks (route 1, Koul et al. 2019). Needs demos saved with hidden states
-METHOD=qbn
-# Every run is saved to its own folder, <run>/students/<METHOD>_<YYYYMMDD-HHMMSS>[_<STUDENT_LABEL>]/,
-# so nothing is overwritten. Optional label to tell experiments apart, e.g. h4_o5
-STUDENT_LABEL=qbn_1_2
-
-# ---------------------------------------------------------------------------
 # DAgger (METHOD=dagger or tree)
 # ---------------------------------------------------------------------------
 # Rounds of collect -> aggregate -> retrain
-DAGGER_ROUNDS=10
+DAGGER_ROUNDS=5
 # Episodes played per round to collect new expert labels
 DAGGER_EPISODES_PER_ROUND=20
 # BC epochs on the aggregated data after each round
@@ -87,7 +85,7 @@ TREE_MIN_SAMPLES_LEAF=20
 # -1/0/+1, so more units allow more FSM states / input symbols: more faithful, but larger
 # and with more never-seen (state, symbol) pairs at play time
 QBN_HIDDEN_LATENT=4
-QBN_OBS_LATENT=4
+QBN_OBS_LATENT=5
 # Width of the QBN layers and their training
 QBN_WIDTH=512
 QBN_EPOCHS=150
@@ -95,13 +93,13 @@ QBN_BATCH_SIZE=256
 QBN_LR=0.001
 # Action loss on the hidden QBN: a small head must predict the expert's action from the hidden
 # code, so memories that lead to different actions get different states. 0 = reconstruction only
-QBN_ACTION_WEIGHT=0.1
+QBN_ACTION_WEIGHT=0.5
 # Q-weighted action loss, for the action head above and the MMN fine-tuning below. 0 = every wrong
 # action costs the same (cross-entropy to the expert's action). > 0 = the target is the expert's
 # softmax(Q / temperature) over legal actions, Q measured in typical Q gaps (best - second best), so
 # near-tied actions cost little and clearly worse ones a lot. 0.3: a typical runner-up gets ~4% of
 # the target, a near-tie about half. Smaller = closer to plain cross-entropy. Needs iql/vdn/qmix
-QBN_Q_TEMPERATURE=0.3
+QBN_Q_TEMPERATURE=0.7
 # True: insert the QBNs into the expert's GRU (Moore machine network), so transitions are computed
 # by the network and fully deterministic; needs an iql/vdn/qmix expert and GREEDY=True demos.
 # False: build the table from the expert's own quantised hidden states
@@ -111,19 +109,29 @@ QBN_FINETUNE_EPOCHS=150
 # Trajectories per fine-tuning step, and its learning rate
 QBN_FINETUNE_BATCH_SIZE=128
 QBN_FINETUNE_LR=0.0003
+# Clip fine-tuning gradients (here and in QBN DAgger) to this norm; 0 = no clipping. Steps whose
+# loss is NaN / infinite are skipped, and an epoch that leaves the weights non-finite is undone
+QBN_MAX_GRAD_NORM=1.0
 
 # DAgger for the MMN (QBN_MMN=True only), after the fine-tuning above. 0 rounds = off.
 # Each round: the MMN plays QBN_DAGGER_EPISODES_PER_ROUND games (each unit follows the expert with
 # probability beta, falling 1 -> 0 over QBN_DAGGER_BETA_RAMPDOWN rounds), the expert labels every
 # step, and the MMN is fine-tuned on all games so far for QBN_DAGGER_EPOCHS_PER_ROUND epochs (same
-# batch size / learning rate as above). The FSM is extracted from the demos plus the DAgger games
-QBN_DAGGER_ROUNDS=10
+# batch size as above, learning rate QBN_DAGGER_LR). The FSM is extracted from the demos plus the DAgger games
+QBN_DAGGER_ROUNDS=5
 QBN_DAGGER_EPISODES_PER_ROUND=200
 QBN_DAGGER_EPOCHS_PER_ROUND=10
 QBN_DAGGER_BETA_RAMPDOWN=3
+# DAgger fine-tuning learning rate (unset = QBN_FINETUNE_LR). One Adam optimiser is kept across all
+# rounds; a lower rate than the first fine-tune keeps rounds from undoing each other
+QBN_DAGGER_LR=0.0001
 # Games the MMN plays alone after each round, for the win-rate-by-round curve (0 = skip).
 # The same games every round, so rounds are compared on equal terms
-QBN_DAGGER_EVAL_EPISODES=50
+QBN_DAGGER_EVAL_EPISODES=100
+
+# Extract the FSM from the round with the best alone win rate instead of the last round.
+# Rounds can swing a lot (e.g. 0.88 in one round, 0.00 in the next), so this is usually wanted
+QBN_DAGGER_KEEP_BEST=True
 
 # Merge states with the same action and equivalent transitions
 QBN_MINIMISE=True

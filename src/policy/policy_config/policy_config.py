@@ -59,7 +59,7 @@ class PolicyConfiguration(BaseSettings):
     ALG: Algorithm = "ippo"
 
     # Shared by all algorithms
-    TOTAL_TIMESTEPS: int = 3_000_000
+    TOTAL_TIMESTEPS: int = 2_000_000
     GAMMA: float = 0.99
     NUM_SEEDS: int = 1
 

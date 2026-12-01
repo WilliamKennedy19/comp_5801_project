@@ -6,9 +6,10 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class FSMDistillationConfiguration(BaseSettings):
-    """Settings for cloning a trained blue-team policy with imitation's behaviour cloning (BC).
+    """Settings for distilling a trained blue-team expert into a student (bc, dagger, tree, qbn).
 
-    Field names match the .fsm_env keys exactly.
+    Field names match the .fsm_env keys exactly. Only .fsm_env is read: the expert is chosen by
+    EXPERT_RUN, and the simulation and team env files have no effect on distillation.
     """
 
     model_config = SettingsConfigDict(
@@ -18,13 +19,15 @@ class FSMDistillationConfiguration(BaseSettings):
         extra="ignore",
     )
 
-    # Expert to clone: selects blue_team_policy/results/demos/<ALG>_<MAP_NAME>_demos.npz,
-    # saved by simulation/simulation.py. Unset means use .blue_env's ALG and .sim_env's MAP_NAME,
-    # so both steps follow the same expert.
+    # Expert to distil: its run folder, relative to src/ (or to rl_fsm/, or absolute), e.g.
+    # output/3m/vdn/20261113-122905_baseline. Unset = the newest blue run that has both trained
+    # weights and demos (eval/demos.npz). Everything else about the expert (map, algorithm,
+    # environment, network sizes) is read from that run's folder and run.json, never from
+    # .sim_env or the team env files.
+    EXPERT_RUN: str | None = None
+    # Filled in from EXPERT_RUN; not settings. Kept on the config so the saved metrics record them
     ALG: str | None = None
     MAP_NAME: str | None = None
-    # Explicit demos file; overrides ALG/MAP_NAME when set
-    DEMOS_PATH: str | None = None
 
     # Student network: hidden layer sizes of the feed-forward policy
     BC_HIDDEN_SIZES: list[int] = Field(default_factory=lambda: [64, 64])
@@ -93,6 +96,9 @@ class FSMDistillationConfiguration(BaseSettings):
     QBN_FINETUNE_EPOCHS: int = 20
     QBN_FINETUNE_BATCH_SIZE: int = 128  # trajectories per step
     QBN_FINETUNE_LR: float = 0.0001
+    # Clip the fine-tuning gradients (initial fine-tune and QBN DAgger) to this norm; 0 = no clipping.
+    # Steps with a NaN / infinite loss are always skipped, whatever this is
+    QBN_MAX_GRAD_NORM: float = 1.0
     # DAgger for the MMN (QBN_MMN only): after fine-tuning, QBN_DAGGER_ROUNDS rounds of: the MMN
     # plays QBN_DAGGER_EPISODES_PER_ROUND games (mixed with the expert with probability beta, which
     # falls to 0 over QBN_DAGGER_BETA_RAMPDOWN rounds), the expert labels every step, and the MMN is
@@ -103,11 +109,17 @@ class FSMDistillationConfiguration(BaseSettings):
     QBN_DAGGER_EPOCHS_PER_ROUND: int = 5
     QBN_DAGGER_BETA_RAMPDOWN: int = 3
     QBN_DAGGER_EVAL_EPISODES: int = 10
+    # Learning rate of the QBN DAgger fine-tuning; unset = QBN_FINETUNE_LR. One optimiser is kept
+    # across all rounds, so each round continues training rather than restarting Adam
+    QBN_DAGGER_LR: float | None = None
+    # Restore the MMN of the round with the best alone win rate before extracting the FSM, instead
+    # of the last round's (rounds can swing a lot). Needs QBN_DAGGER_EVAL_EPISODES > 0
+    QBN_DAGGER_KEEP_BEST: bool = True
     # Merge states with the same action and equivalent transitions
     QBN_MINIMISE: bool = True
     # Episodes the FSM plays alone in SMAX to measure its win rate (0 = skip)
     FSM_EVAL_EPISODES: int = 20
 
     # Save the first N of the final student-alone episodes as replays for the visualizer
-    # (output/<MAP_NAME>/<ALG>/<run_id>/students/<METHOD>_<timestamp>/<METHOD>_ep<i>.json); 0 = none
+    # (<EXPERT_RUN>/students/<METHOD>_<timestamp>/<METHOD>_ep<i>.json); 0 = none
     REPLAY_EPISODES: int = 5

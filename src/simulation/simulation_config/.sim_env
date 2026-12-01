@@ -6,11 +6,13 @@
 # Environment
 # ---------------------------------------------------------------------------
 
-# Environment class. Allies (blue) are learned; enemies (red) use the built-in heuristic.
+# Environment class for blue training: allies (blue) learn; enemies (red) use the built-in
+# heuristic. Ignored when TRAIN_TEAM=red_team, which uses FSMAllySMAX (blue played by an FSM).
 ENV_NAME=HeuristicEnemySMAX
 
 # SMAX scenario passed to map_name_to_scenario (e.g. 3m, 2s3z, 5m_vs_6m, 3s5z).
-MAP_NAME=5m_vs_6m
+# Must be the map the blue FSM was extracted on when TRAIN_TEAM=red_team
+MAP_NAME=3m
 
 # ENV_KWARGS (nested in the yaml, so not expressible directly in .env) are passed
 # to HeuristicEnemySMAX(...). Defaults:
@@ -18,27 +20,46 @@ MAP_NAME=5m_vs_6m
 #   walls_cause_death=True   units that walk into the map edge die
 #   attack_mode=closest      heuristic enemy targets the closest ally ("closest" | "random")
 
+ENV_KWARGS={"see_enemy_actions": true, "walls_cause_death": false, "attack_mode": "closest"}
+
 # ---------------------------------------------------------------------------
 # What a run does
 # ---------------------------------------------------------------------------
 
-# Train the ally's policy in a new run folder
-TRAIN=True
+# Train the learning team's policy in a new run folder
+TRAIN=False
 
 # Evaluate a run's policy and save its summary, demos and replays. Evaluates the run just
 # trained, else RUN_ID, else the newest run with trained weights
 EVALUATE=True
+
+# Which team learns:
+#   blue_team  blue's ALG (.blue_env) learns against the heuristic red team (runs in output/<MAP>/<ALG>/)
+#   red_team   red's ALG (.red_env: iql, vdn or qmix) learns against blue played by the FSM in
+#              .blue_env (ALG=fsm, FSM_PATH=...); runs in output/<MAP>/red_<ALG>/
+#   With TRAIN=False and a trained network as blue in .blue_env (ALG=vdn, RUN_ID), red_team
+#   evaluates the red run (RUN_ID below) against that network instead of the FSM.
+TRAIN_TEAM=red_team
+
+# Red training against the blue FSM only: potential-based reward for red closing in on blue
+# (0 = off). Each step adds gamma*phi(s') - phi(s), phi = -value x mean distance from red to the
+# nearest blue / map width, and phi = 0 when the episode ends. It sums to a constant per episode, so
+# which policy is best is unchanged (Ng et al. 1999); it only helps red find a blue team that waits
+# out of sight. 0.5: closing ~15 units earns ~0.23 in total, vs 2 for a win. Evaluation never uses
+# it, and wins are counted from the units left alive
+RED_APPROACH_SHAPING=2
 
 # ---------------------------------------------------------------------------
 # Output runs: output/<MAP_NAME>/<ALG>/<run_id>/{run.json, train/, eval/, students/}
 # ---------------------------------------------------------------------------
 
 # Optional label added to the new run's id (<YYYYMMDD-HHMMSS>_<label>)
-RUN_LABEL=baseline
+RUN_LABEL=vs-fsm-qmix-qbn-1-2
 
-# Which run to use when evaluating or distilling, e.g. 20261112-214029_hidden128.
-# Leave unset to use the newest run that has trained weights.
-# RUN_ID=
+# Which run to evaluate (TRAIN=False), e.g. 20261112-214029_hidden128, in output/<MAP_NAME>/<ALG>/
+# (red_<ALG>/ when TRAIN_TEAM=red_team). Leave unset to use the newest run that has trained weights.
+# Distillation doesn't read this: it uses EXPERT_RUN in .fsm_env.
+RUN_ID=20261130-222452_vs-fsm-qmix-qbn-1-2
 
 # ---------------------------------------------------------------------------
 # Evaluation

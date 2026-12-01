@@ -254,41 +254,79 @@ def val_metrics(mmn: MMN, val: dict) -> dict:
 
 
 def finetune(mmn: MMN, train: dict, val: dict, epochs: int, batch_size: int, lr: float,
-             prefix: str = "MMN fine-tune", on_epoch=None, temperature: float = 0.0) -> dict:
+             prefix: str = "MMN fine-tune", on_epoch=None, temperature: float = 0.0,
+             optimiser: th.optim.Optimizer | None = None, max_grad_norm: float | None = None) -> dict:
     """Train the whole MMN to reproduce the expert's actions, through the straight-through
     quantisers, so the expert's weights adapt to its discrete memory. The loss is masked
     cross-entropy to the expert's action, or with temperature > 0 (and train["expert_q"] from
     ExpertQ.attach) cross-entropy to the expert's softmaxed Q-values (Q-weighted, see action_loss).
 
-    on_epoch(epoch, metrics): called after every epoch with "train_ce", "val_mmn_accuracy" and,
-    when val carries "expert_q", "val_q_regret".
+    Guards against divergence:
+      - gradients are clipped to max_grad_norm (None or <= 0 = no clipping);
+      - a batch whose loss or gradient is NaN / infinite is skipped (no update);
+      - if the weights still end an epoch non-finite, the weights and optimiser state from the
+        start of that epoch are restored.
+
+    Args:
+        optimiser: an existing optimiser over mmn.parameters() to continue with (QBN DAgger keeps
+            one across rounds, so each round doesn't restart Adam's moment estimates). None = a
+            new Adam with learning rate lr.
+
+    on_epoch(epoch, metrics): called after every epoch with "train_ce", "val_mmn_accuracy", "grad_norm"
+    (mean gradient norm before clipping), "skipped_steps", "restored" and, when val carries
+    "expert_q", "val_q_regret".
 
     Returns:
         dict: the last epoch's metrics.
     """
-    optimiser = th.optim.Adam(mmn.parameters(), lr=lr)
+    if optimiser is None:
+        optimiser = th.optim.Adam(mmn.parameters(), lr=lr)
+    params = [p for p in mmn.parameters() if p.requires_grad]
+    clip = max_grad_norm if max_grad_norm and max_grad_norm > 0 else float("inf")
     n = train["obs"].shape[0]
     last = {}
     for epoch in range(1, epochs + 1):
+        # Snapshot to fall back on if this epoch leaves the weights non-finite
+        weights = {k: v.detach().clone() for k, v in mmn.state_dict().items()}
+        opt_state = copy.deepcopy(optimiser.state_dict())
         mmn.train()
-        total = 0.0
+        total, rows, skipped, norms = 0.0, 0, 0, []
         for idx in th.randperm(n, device=train["obs"].device).split(batch_size):
             batch = select(train, idx)
             q, *_ = unroll(mmn, batch)
             m = batch["mask"]
             expert_q = batch["expert_q"][m] if "expert_q" in batch else None
             loss = action_loss(q[m], batch["acts"][m], batch["avail"][m], expert_q, temperature)
+            if not th.isfinite(loss):
+                skipped += 1
+                continue
             optimiser.zero_grad()
             loss.backward()
+            norm = th.nn.utils.clip_grad_norm_(params, clip)
+            if not th.isfinite(norm):
+                optimiser.zero_grad()
+                skipped += 1
+                continue
             optimiser.step()
+            norms.append(norm.item())
             total += loss.item() * len(idx)
+            rows += len(idx)
+        restored = not all(th.isfinite(p).all() for p in mmn.parameters())
+        if restored:
+            mmn.load_state_dict(weights)
+            optimiser.load_state_dict(opt_state)
         mmn.eval()
-        last = {"train_ce": total / n, **val_metrics(mmn, val)}
+        last = {"train_ce": total / rows if rows else float("nan"), **val_metrics(mmn, val),
+                "grad_norm": float(np.mean(norms)) if norms else float("nan"),
+                "skipped_steps": skipped, "restored": restored}
         if on_epoch:
             on_epoch(epoch, last)
         print(f"{prefix} epoch {epoch:3d} | train CE {last['train_ce']:.4f} "
               f"| val MMN accuracy {last['val_mmn_accuracy']:.3f}"
-              + (f" | val Q regret {last['val_q_regret']:.3f}" if "val_q_regret" in last else ""))
+              + (f" | val Q regret {last['val_q_regret']:.3f}" if "val_q_regret" in last else "")
+              + f" | grad norm {last['grad_norm']:.2f}"
+              + (f" | skipped {skipped} non-finite steps" if skipped else "")
+              + (" | weights went non-finite: restored the start of this epoch" if restored else ""))
     return last
 
 

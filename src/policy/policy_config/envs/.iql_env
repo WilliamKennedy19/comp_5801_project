@@ -1,6 +1,10 @@
 # ---------------------------------------------------------------------------
-# IQL 
+# IQL
 # Defaults from JaxMARL/baselines/QLearning/config/alg/ql_rnn_smax.yaml
+#
+# The learning settings match the blue VDN experts that trained well
+# (output/5m_vs_6m/vdn/20261126-174037_baseline: 0.89; 3m: 0.90), since IQL is the same Q-learner
+# without the sum of Q-values. "Was:" comments give the values before that change.
 # ---------------------------------------------------------------------------
 
 # Parallel environments. These learn off-policy from a replay buffer, so need far fewer than IPPO.
@@ -24,14 +28,14 @@ QL_MIXER_HYPERNET_HIDDEN_DIM=64
 QL_MIXER_INIT_SCALE=0.1
 
 # Epsilon-greedy exploration: probability of a random action decays from START to FINISH
-# over the first EPS_DECAY fraction of updates.
+# over the first EPS_DECAY fraction of updates. Was: 0.3
 QL_EPS_START=1.0
 QL_EPS_FINISH=0.05
-QL_EPS_DECAY=0.3
+QL_EPS_DECAY=0.1
 
-# Adam learning rate (much lower than IPPO), and whether to decay it linearly.
-QL_LR=0.0003
-QL_LR_LINEAR_DECAY=True
+# Adam learning rate (much lower than IPPO), and whether to decay it linearly. Was: 0.0003 / True
+QL_LR=0.0001
+QL_LR_LINEAR_DECAY=False
 
 # Gradient steps per update.
 QL_NUM_EPOCHS=8
@@ -40,19 +44,22 @@ QL_NUM_EPOCHS=8
 QL_MAX_GRAD_NORM=10
 
 # Target network: updated every TARGET_UPDATE_INTERVAL updates; TAU=1 copies it fully.
-QL_TARGET_UPDATE_INTERVAL=1
-QL_TAU=0.005
+# Was: 1 / 0.005 (a soft update every update)
+QL_TARGET_UPDATE_INTERVAL=10
+QL_TAU=1.0
 
-# Env steps collected before learning starts (fills the buffer first).
-QL_LEARNING_STARTS=50000
+# Env steps collected before learning starts (fills the buffer first). Was: 50000
+QL_LEARNING_STARTS=10000
 
-# Rewards are multiplied by this before learning.
-QL_REW_SCALE=2
+# Rewards are multiplied by this before learning. Was: 2
+QL_REW_SCALE=10
 
 # Greedy evaluation during training: every TEST_INTERVAL fraction of updates,
 # over TEST_NUM_ENVS episodes of up to TEST_NUM_STEPS steps. (JaxMARL default is 512 envs;
 # lowered to save GPU memory.) TEST_INTERVAL * number of updates must be at least 1.
+# Only measures; doesn't affect learning. SMAX episodes end within 100 steps, so 128 test steps
+# are enough, and 64 games give the same curve far cheaper. Was: 256 / 256
 QL_TEST_DURING_TRAINING=True
 QL_TEST_INTERVAL=0.03
-QL_TEST_NUM_STEPS=256
-QL_TEST_NUM_ENVS=256
+QL_TEST_NUM_STEPS=128
+QL_TEST_NUM_ENVS=64

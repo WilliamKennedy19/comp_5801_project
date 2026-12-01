@@ -115,17 +115,24 @@ class Simulation:
             self.red_policy_config = PolicyConfiguration.for_alg(self.red.model_config.ALG)
         return self.red_policy_config.train_config(self.sim_config.model_dump())
 
-    def make_env(self):
+    def make_env(self, train: bool = False):
         """The SMAX environment described by the simulation settings.
 
         With the heuristic enemy, ENV_NAME (HeuristicEnemySMAX), which hides the enemy team. With
         a loaded enemy, the two-team SMAX env, which exposes both teams; the heuristic-only
         ENV_KWARGS (attack_mode, enemy_shoots) are dropped there.
+
+        Args:
+            train: the env the learner trains in. Only then does red, against the blue FSM, get
+                RED_APPROACH_SHAPING; evaluation always plays the unshaped game.
         """
         cfg = self.sim_config
         kwargs = {k: v for k, v in cfg.ENV_KWARGS.items() if k not in ("attack_mode", "enemy_shoots")}
         if self.red_training and not self.blue_is_network:
-            return FSMAllySMAX(self.blue_fsm(), scenario=map_name_to_scenario(cfg.MAP_NAME), **kwargs)
+            shaping = cfg.RED_APPROACH_SHAPING if train else 0.0
+            gamma = self.train_config().get("GAMMA", 0.99)
+            return FSMAllySMAX(self.blue_fsm(), shaping=shaping, gamma=gamma,
+                               scenario=map_name_to_scenario(cfg.MAP_NAME), **kwargs)
         if self.red_training:  # red evaluated against a trained blue network
             return make("SMAX", scenario=map_name_to_scenario(cfg.MAP_NAME), **kwargs)
         if not self.red.is_learned:
@@ -553,11 +560,17 @@ class Simulation:
         })
         return run_dir
 
-    def run(self):
-        """Train and/or evaluate the learner's policy, as TRAIN and EVALUATE in the simulation settings say."""
+    def run(self) -> Path | None:
+        """Train and/or evaluate the learner's policy, as TRAIN and EVALUATE in the simulation settings say.
+
+        Returns:
+            The run folder trained and/or evaluated (None if neither TRAIN nor EVALUATE is set).
+        """
         run_dir = self.train_run() if self.sim_config.TRAIN else None
         if self.sim_config.EVALUATE:
-            self.evaluate(run_dir or self.resolve_run())
+            run_dir = run_dir or self.resolve_run()
+            self.evaluate(run_dir)
+        return run_dir
 
 
 if __name__ == "__main__":
