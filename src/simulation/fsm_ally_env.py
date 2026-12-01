@@ -33,10 +33,8 @@ import run_dirs
 
 def find_fsm_file(path: str | Path) -> Path:
     """The _qbn.pt file of an extracted FSM. path may be the file or its student folder, absolute or
-    relative to src/ (e.g. output/3m/vdn/<run>/students/qbn_<time>_<label>)."""
-    p = Path(path)
-    if not p.is_absolute():
-        p = run_dirs.SRC_DIR / p
+    relative to src/ or rl_fsm/ (e.g. output/3m/blue/vdn/<run>/students/qbn-h5o4/<student>)."""
+    p = run_dirs.resolve_run_path(path)
     if p.is_dir():
         found = sorted(p.glob("*_qbn.pt"))
         if len(found) != 1:

@@ -3,7 +3,8 @@
 # ---------------------------------------------------------------------------
 # The expert's run folder, relative to src/ (src/output/... from rl_fsm/ and absolute paths
 # also work). Its eval/demos.npz, weights and run.json (map, algorithm, environment) are used,
-# and the students are saved into its students/ folder. Leave unset for the newest blue run that
+# and the students are saved into its students/ folder. It must be a teacher,
+# output/<MAP>/blue/<ALG>/<run>. Leave unset for the newest teacher that
 # has weights and demos. .sim_env, .blue_env and .red_env don't affect distillation.
 EXPERT_RUN=src/output/3m/iql/20261129-233623_vs-heuristic-1
 
@@ -27,8 +28,9 @@ BC_HIDDEN_SIZES=[128, 128]
 # qbn:    extract a finite-state machine from the expert's GRU memory with quantised
 #         bottleneck networks (route 1, Koul et al. 2019). Needs demos saved with hidden states
 METHOD=qbn
-# Every run is saved to its own folder, <run>/students/<METHOD>_<YYYYMMDD-HHMMSS>[_<STUDENT_LABEL>]/,
-# so nothing is overwritten. Optional label to tell experiments apart, e.g. h4_o5
+# Every run is saved to its own folder, <run>/students/<kind>/<YYYY-MM-DD_HHMMSS>[_<STUDENT_LABEL>]/,
+# kind from the settings (qbn-h<QBN_HIDDEN_LATENT>o<QBN_OBS_LATENT>, tree-d<TREE_MAX_DEPTH>, bc, dagger),
+# so nothing is overwritten. Optional label for what the path doesn't already say, e.g. lowlr
 STUDENT_LABEL=iql_1_1
 
 # ---------------------------------------------------------------------------

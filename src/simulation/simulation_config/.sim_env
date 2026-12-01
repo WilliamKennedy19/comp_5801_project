@@ -34,11 +34,13 @@ TRAIN=False
 EVALUATE=True
 
 # Which team learns:
-#   blue_team  blue's ALG (.blue_env) learns against the heuristic red team (runs in output/<MAP>/<ALG>/)
+#   blue_team  blue's ALG (.blue_env) learns against the heuristic red team (runs in output/<MAP>/blue/<ALG>/)
 #   red_team   red's ALG (.red_env: iql, vdn or qmix) learns against blue played by the FSM in
-#              .blue_env (ALG=fsm, FSM_PATH=...); runs in output/<MAP>/red_<ALG>/
+#              .blue_env (ALG=fsm, FSM_PATH=...); runs in output/<MAP>/red/<ALG>/vs-<FSM>/,
+#              e.g. red/vdn/vs-blue-qmix-fsm-h5o4/ (named from FSM_PATH)
 #   With TRAIN=False and a trained network as blue in .blue_env (ALG=vdn, RUN_ID), red_team
-#   evaluates the red run (RUN_ID below) against that network instead of the FSM.
+#   evaluates the red run (RUN_ID below) against that network instead of the FSM (results in
+#   <red run>/eval_vs_blue-<ALG>/).
 TRAIN_TEAM=red_team
 
 # Red training against the blue FSM only: potential-based reward for red closing in on blue
@@ -50,14 +52,16 @@ TRAIN_TEAM=red_team
 RED_APPROACH_SHAPING=2
 
 # ---------------------------------------------------------------------------
-# Output runs: output/<MAP_NAME>/<ALG>/<run_id>/{run.json, train/, eval/, students/}
+# Output runs: <run>/{run.json, train/, eval/, students/} (see src/run_dirs.py)
 # ---------------------------------------------------------------------------
 
-# Optional label added to the new run's id (<YYYYMMDD-HHMMSS>_<label>)
+# Optional label added to the new run's folder name (<YYYY-MM-DD_HHMMSS>_<label>). The team,
+# algorithm and opponent are already in the path, so only add what they don't say, e.g. lowlr
 RUN_LABEL=vs-fsm-qmix-qbn-1-2
 
-# Which run to evaluate (TRAIN=False), e.g. 20261112-214029_hidden128, in output/<MAP_NAME>/<ALG>/
-# (red_<ALG>/ when TRAIN_TEAM=red_team). Leave unset to use the newest run that has trained weights.
+# Which run to evaluate (TRAIN=False), by its folder name, e.g. 2026-11-12_214029_hidden128, in
+# output/<MAP>/blue/<ALG>/ (red/<ALG>/vs-*/ when TRAIN_TEAM=red_team). Leave unset to use the newest
+# run that has trained weights.
 # Distillation doesn't read this: it uses EXPERT_RUN in .fsm_env.
 RUN_ID=20261130-222452_vs-fsm-qmix-qbn-1-2
 

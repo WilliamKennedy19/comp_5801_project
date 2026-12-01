@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
-# Run folders (output/<MAP_NAME>/<ALG>/<run_id>/{train,eval,students}) are defined in run_dirs.py;
+# Run folders (output/<MAP>/{blue,red}/<ALG>/.../<run>/{train,eval,students}) are defined in run_dirs.py;
 # re-exported here for existing callers
 from run_dirs import OUTPUT_DIR, RUN_FOLDERS, create_run_directory  # noqa: F401
 

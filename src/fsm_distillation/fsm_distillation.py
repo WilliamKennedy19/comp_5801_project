@@ -13,7 +13,7 @@ METHOD selects the student (config/fsm_distill/.fsm_env):
   qbn     finite-state machine extracted from the expert's recurrent memory with quantised
           bottleneck networks (Koul et al., 2019; qbn_fsm.py)
 
-The expert is the run folder EXPERT_RUN in .fsm_env (output/<MAP>/<ALG>/<run_id>), else the newest
+The expert is the run folder EXPERT_RUN in .fsm_env (output/<MAP>/blue/<ALG>/<run>), else the newest
 blue run with weights and demos. Its map, algorithm and environment come from that folder and its
 run.json, so this script reads no other module's env files (.sim_env, .blue_env, .red_env).
 
@@ -47,7 +47,7 @@ from imitation.algorithms import bc, dagger
 from imitation.data import types
 from stable_baselines3.common.policies import ActorCriticPolicy
 
-# Demos and students live in the expert's run folder (output/<MAP>/<ALG>/<run_id>/{eval,students})
+# Demos and students live in the expert's run folder (output/<MAP>/blue/<ALG>/<run>/{eval,students})
 
 # Per-row arrays in the demos; the rest (episode_won, feature_names, action_names) are per-file
 ROW_KEYS = ("obs", "avail", "acts", "episode", "hidden", "agent", "step")
@@ -94,7 +94,7 @@ def resolve_expert(cfg: FSMDistillationConfiguration, expert_run: Path | str | N
 
     Returns:
         cfg with EXPERT_RUN set to the run folder (relative to src/ when inside it), and ALG and
-        MAP_NAME set from the folder's place in output/<MAP>/<ALG>/<run_id>.
+        MAP_NAME set from the folder's place in output/<MAP>/blue/<ALG>/<run>.
     """
     chosen = expert_run or cfg.EXPERT_RUN
     if chosen:
@@ -106,15 +106,15 @@ def resolve_expert(cfg: FSMDistillationConfiguration, expert_run: Path | str | N
                      "evaluate one with simulation/simulation.py, or set EXPERT_RUN in .fsm_env.")
     if not run_dir.is_dir():
         sys.exit(f"EXPERT_RUN {chosen}: no such run folder ({run_dir}).")
-    try:
-        map_name, alg, _ = run_dir.relative_to(run_dirs.OUTPUT_DIR).parts
-    except ValueError:
-        sys.exit(f"EXPERT_RUN {chosen} is not a run folder output/<MAP>/<ALG>/<run_id> in {run_dirs.OUTPUT_DIR}.")
+    where = run_dirs.parse_path(run_dir)
+    if not run_dirs.is_run_dir(run_dir) or not where:
+        sys.exit(f"EXPERT_RUN {chosen} is not a run folder output/<MAP>/blue/<ALG>/<run> in {run_dirs.OUTPUT_DIR}.")
+    map_name, alg = where["map"], where["alg"]
 
     info = run_dirs.read_run_json(run_dir)
     recorded = info.get("config", {})
-    if alg.startswith("red_") or info.get("team") == "red_team":
-        sys.exit(f"{run_dir} is a red-team run. Distillation needs a blue expert (output/<MAP>/<ALG>/<run_id>).")
+    if where["team"] == "red" or info.get("team") == "red_team":
+        sys.exit(f"{run_dir} is a red-team run. Distillation needs a teacher (output/<MAP>/blue/<ALG>/<run>).")
     if alg in ("fsm", "heuristic"):
         sys.exit(f"{run_dir}: ALG={alg} is not a trained expert to distil.")
     for key, value in (("MAP_NAME", map_name), ("ALG", alg)):
@@ -375,7 +375,7 @@ def student_replay(cfg: FSMDistillationConfiguration, env, stem: Path, kind: str
     """
     if cfg.REPLAY_EPISODES <= 0:
         return None
-    # Next to the student's own files (<run>/students/<METHOD>_<timestamp>/)
+    # Next to the student's own files (<run>/students/<kind>/<student>/)
     print(f"Saving {cfg.REPLAY_EPISODES} replays of the student to {stem.parent}")
     return {
         "env": env,
@@ -994,9 +994,9 @@ def run_fsm_distillation(expert_run: Path | str | None = None):
     train_demos, val_demos = split_demos(demos, cfg.VAL_FRACTION, np.random.default_rng(cfg.SEED))
 
     # Save into the expert's run (<run>/students/), next to the demos and expert it came from.
-    # Each distillation gets its own <METHOD>_<timestamp>[_<STUDENT_LABEL>]/ folder, so none
-    # overwrites another.
-    student_dir = run_dirs.create_student_directory(expert_run_dir(cfg) / "students", cfg.METHOD, cfg.STUDENT_LABEL)
+    # Each distillation gets its own <kind>/<timestamp>[_<STUDENT_LABEL>]/ folder (kind from the
+    # settings, e.g. qbn-h5o4), so none overwrites another.
+    student_dir = run_dirs.create_student_directory(expert_run_dir(cfg), cfg.model_dump(), cfg.STUDENT_LABEL)
     stem = student_dir / f"{cfg.METHOD}_{cfg.ALG}_{cfg.MAP_NAME}"
     print(f"Saving the student to {student_dir}")
     # Metrics are written after every epoch / round from here on, and once more at the end

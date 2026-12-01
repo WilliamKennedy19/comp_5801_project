@@ -99,11 +99,17 @@ class Simulation:
         return self.sim_config.TRAIN_TEAM == "red_team"
 
     @property
-    def run_alg(self) -> str:
-        """The learner's folder name under output/<MAP>/: its ALG, prefixed with red_ for the red
-        team so its runs are never mistaken for blue experts (e.g. by distillation)."""
-        alg = self.learner.model_config.ALG
-        return f"red_{alg}" if self.red_training else alg
+    def learner_team(self) -> str:
+        """The learner's team folder under output/<MAP>/: blue (teachers) or red."""
+        return "red" if self.red_training else "blue"
+
+    def fsm_opponent(self) -> str:
+        """The blue FSM red trains against, as named in red's run folder: blue-qmix-fsm-h5o4."""
+        student_dir = run_dirs.student_dir_of(self.blue_fsm().path)
+        if student_dir is None:
+            raise ValueError(f"FSM_PATH {self.blue_fsm().path} is not inside a student folder "
+                             "output/<MAP>/blue/<ALG>/<run>/students/<kind>/<student>")
+        return run_dirs.fsm_opponent(student_dir)
 
     def train_config(self) -> dict:
         """The learner's policy settings plus the simulation's, as JaxMARL's make_train reads them."""
@@ -142,7 +148,7 @@ class Simulation:
     @property
     def blue_is_network(self) -> bool:
         """With TRAIN_TEAM=red_team: blue is a trained network (.blue_env ALG=vdn etc., its run from
-        RUN_ID / RUN_FOLDER in .blue_env) rather than the FSM. Red can only be evaluated then."""
+        RUN_ID / RUN_TEAM in .blue_env) rather than the FSM. Red can only be evaluated then."""
         return self.blue.model_config.ALG not in ("fsm", "heuristic")
 
     def blue_fsm(self) -> JaxMMNFSM:
@@ -389,25 +395,32 @@ class Simulation:
 
     def evaluate(self, run_dir: Path):
         """Evaluate the learner's policy from run_dir, writing summary.json, demos and replays to
-        <run>/eval (blue against the heuristic enemy, or red against the blue FSM) or
-        <run>/eval_vs_<enemy ALG> (blue against a loaded enemy). Wins, returns and demos are the
-        learner's."""
+        <run>/eval against the run's own opponent (blue: the heuristic; red: the blue FSM it
+        trained against) or <run>/eval_vs_<opponent> against another (see run_dirs.py). Wins,
+        returns and demos are the learner's."""
         cfg = self.sim_config
         alg = self.learner.model_config.ALG
         # Red evaluated against a trained blue network (two-team env), not the blue FSM
         blue_net = self.red_training and self.blue_is_network
-        # The opponent, as recorded in the summary and replays
-        if blue_net:
-            enemy_alg = f"blue_{self.blue.model_config.RUN_FOLDER or self.blue.model_config.ALG}"
-        else:
-            enemy_alg = "fsm" if self.red_training else self.red.model_config.ALG
-        # The expert's own evaluation (against the heuristic) is what distillation reads from
-        # <run>/eval; fights against a loaded enemy go in a folder of their own
+        # Blue evaluated against a loaded red team instead of the heuristic
         loaded_enemy = self.red.is_learned and not self.red_training
-        if loaded_enemy:
-            # e.g. eval_vs_vdn (a blue expert playing red) or eval_vs_red_vdn (a network trained as red)
-            enemy_alg = self.red.model_config.RUN_FOLDER or enemy_alg
-        eval_dir = run_dir / (f"eval_vs_{enemy_alg}" if loaded_enemy or blue_net else "eval")
+        # The opponent, as recorded in the summary and replays and naming eval_vs_<opponent>:
+        # blue-qmix (a teacher network), red-vdn (a network trained as red), blue-qmix-fsm-h5o4 (an FSM)
+        red_cfg, blue_cfg = self.red.model_config, self.blue.model_config
+        if blue_net:
+            enemy_alg = run_dirs.network_opponent(blue_cfg.RUN_TEAM or "blue", blue_cfg.ALG)
+        elif self.red_training:
+            enemy_alg = self.fsm_opponent()
+        elif loaded_enemy and red_cfg.ALG == "fsm":
+            enemy_alg = run_dirs.fsm_opponent(run_dirs.student_dir_of(red_cfg.FSM_PATH)) \
+                if red_cfg.FSM_PATH and run_dirs.student_dir_of(red_cfg.FSM_PATH) else "fsm"
+        elif loaded_enemy:
+            enemy_alg = run_dirs.network_opponent(red_cfg.RUN_TEAM or "blue", red_cfg.ALG)
+        else:
+            enemy_alg = "heuristic"
+        # The run's own evaluation is what distillation (blue) and the viewer read from <run>/eval;
+        # fights against another opponent go in a folder of their own
+        eval_dir = run_dir / run_dirs.eval_folder(enemy_alg if loaded_enemy or blue_net else None)
         eval_dir.mkdir(parents=True, exist_ok=True)
         if blue_net:
             print(f"Evaluating red run {run_dir} against the blue {self.blue.model_config.ALG} network")
@@ -421,7 +434,7 @@ class Simulation:
             # Red's trained network, on FSMAllySMAX (whose agents are the red units)
             policy = self.red.load_policy(
                 env, self.train_config(), cfg.MAP_NAME, run_id=run_dir.name, greedy=cfg.GREEDY,
-                alg_dir=self.run_alg,
+                run_team="red",
             )
         else:
             policy = self.blue.load_policy(
@@ -433,14 +446,12 @@ class Simulation:
             enemy_policy = self.red.load_policy(
                 env, self.red_train_config(), cfg.MAP_NAME,
                 run_id=self.red.model_config.RUN_ID, greedy=cfg.GREEDY, fsm=self.red_fsm_controller,
-                alg_dir=self.red.model_config.RUN_FOLDER,
             )
         if blue_net:
-            # Blue's trained network: its run from RUN_ID / RUN_FOLDER in .blue_env
-            blue_cfg = PolicyConfiguration.for_alg(self.blue.model_config.ALG).train_config(cfg.model_dump())
+            # Blue's trained network: its run from RUN_ID / RUN_TEAM in .blue_env
+            blue_policy_cfg = PolicyConfiguration.for_alg(blue_cfg.ALG).train_config(cfg.model_dump())
             blue_policy = self.blue.load_policy(
-                env, blue_cfg, cfg.MAP_NAME, run_id=self.blue.model_config.RUN_ID, greedy=cfg.GREEDY,
-                alg_dir=self.blue.model_config.RUN_FOLDER,
+                env, blue_policy_cfg, cfg.MAP_NAME, run_id=blue_cfg.RUN_ID, greedy=cfg.GREEDY,
             )
             run_episode = self._make_two_team_runner(env, blue_policy, policy, learner="red")
         else:
@@ -478,9 +489,9 @@ class Simulation:
 
         summary = {
             "run_id": run_dir.name, "alg": alg, "team": cfg.TRAIN_TEAM, "enemy": enemy_alg,
-            **({"blue_fsm": str(self.blue_fsm().path)} if self.red_training and not blue_net else {}),
-            **({"enemy_run": str(self.red.run_dir)} if loaded_enemy and self.red.run_dir else {}),
-            **({"opponent_run": str(self.blue.run_dir)} if blue_net else {}),
+            **({"blue_fsm": run_dirs.display_path(self.blue_fsm().path)} if self.red_training and not blue_net else {}),
+            **({"enemy_run": run_dirs.display_path(self.red.run_dir)} if loaded_enemy and self.red.run_dir else {}),
+            **({"opponent_run": run_dirs.display_path(self.blue.run_dir)} if blue_net else {}),
             "map": cfg.MAP_NAME,
             "started": started, "finished": run_dirs.now(),
             "episodes": cfg.EPISODES, "seed": cfg.SEED, "greedy": cfg.GREEDY,
@@ -508,20 +519,21 @@ class Simulation:
         """The run folder to evaluate: RUN_ID, else the newest run with trained weights, else (blue
         only) legacy weights imported into a new run."""
         cfg = self.sim_config
-        alg = self.run_alg
-        run_dir = run_dirs.find_run(cfg.MAP_NAME, alg, cfg.RUN_ID)
+        alg = self.learner.model_config.ALG
+        run_dir = run_dirs.find_run(cfg.MAP_NAME, self.learner_team, alg, cfg.RUN_ID)
         if run_dir is None and not self.red_training:
             run_dir = run_dirs.import_legacy_run(cfg.MAP_NAME, alg)
         if run_dir is None or not (run_dir / run_dirs.WEIGHTS).exists():
-            where = run_dir or run_dirs.OUTPUT_DIR / cfg.MAP_NAME / alg
+            where = run_dir or run_dirs.alg_dir(cfg.MAP_NAME, self.learner_team, alg)
             raise FileNotFoundError(f"No trained weights for {alg} on {cfg.MAP_NAME} in {where}. Train them first (TRAIN=True).")
         return run_dir
 
     def train_run(self) -> Path:
         """Train the learner's policy in a new run folder.
 
-        Writes output/<MAP_NAME>/<ALG or red_ALG>/<run_id>/run.json and
-        train/{weights.safetensors, metrics.csv}.
+        Writes <run>/run.json and train/{weights.safetensors, metrics.csv}, the run being
+        output/<MAP>/blue/<ALG>/<time>[_<RUN_LABEL>] or, for red,
+        output/<MAP>/red/<ALG>/vs-<blue FSM>/<time>[_<RUN_LABEL>] (see run_dirs.py).
         """
         if self.red_training:
             if self.blue_is_network:
@@ -541,13 +553,16 @@ class Simulation:
             )
         cfg = self.sim_config
         alg = self.learner.model_config.ALG
-        run_dir = run_dirs.create_run_directory(cfg.MAP_NAME, self.run_alg, cfg.RUN_LABEL)
+        run_dir = run_dirs.create_run_directory(
+            cfg.MAP_NAME, self.learner_team, alg, cfg.RUN_LABEL,
+            opponent=self.fsm_opponent() if self.red_training else None,
+        )
         print(f"Run folder: {run_dir}")
 
         run_dirs.write_run_json(run_dir, {
             "map": cfg.MAP_NAME, "alg": alg, "team": cfg.TRAIN_TEAM, "label": cfg.RUN_LABEL,
             "status": "training", "started": run_dirs.now(), "jaxmarl_commit": run_dirs.jaxmarl_commit(),
-            **({"blue_fsm": str(self.blue_fsm().path)} if self.red_training else {}),
+            **({"blue_fsm": run_dirs.display_path(self.blue_fsm().path)} if self.red_training else {}),
             "config": self.train_config(),
         })
         try:

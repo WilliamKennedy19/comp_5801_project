@@ -20,7 +20,7 @@ class FSMDistillationConfiguration(BaseSettings):
     )
 
     # Expert to distil: its run folder, relative to src/ (or to rl_fsm/, or absolute), e.g.
-    # output/3m/vdn/20261113-122905_baseline. Unset = the newest blue run that has both trained
+    # output/3m/blue/vdn/2026-11-13_122905. Unset = the newest teacher (blue run) that has both trained
     # weights and demos (eval/demos.npz). Everything else about the expert (map, algorithm,
     # environment, network sizes) is read from that run's folder and run.json, never from
     # .sim_env or the team env files.
@@ -51,7 +51,8 @@ class FSMDistillationConfiguration(BaseSettings):
     # "tree": the DAgger loop with a decision-tree student. "qbn": extract an FSM from the
     # expert's recurrent memory with quantised bottleneck networks.
     METHOD: Literal["bc", "dagger", "tree", "qbn"] = "tree"
-    # Each distillation is saved to <run>/students/<METHOD>_<YYYYMMDD-HHMMSS>[_<STUDENT_LABEL>]/;
+    # Each distillation is saved to <run>/students/<kind>/<YYYY-MM-DD_HHMMSS>[_<STUDENT_LABEL>]/,
+    # kind from the settings: qbn-h<QBN_HIDDEN_LATENT>o<QBN_OBS_LATENT>, tree-d<TREE_MAX_DEPTH>, bc, dagger;
     # the label (e.g. "h4_o5") is optional and only helps tell experiments apart
     STUDENT_LABEL: str = ""
 
@@ -121,5 +122,5 @@ class FSMDistillationConfiguration(BaseSettings):
     FSM_EVAL_EPISODES: int = 20
 
     # Save the first N of the final student-alone episodes as replays for the visualizer
-    # (<EXPERT_RUN>/students/<METHOD>_<timestamp>/<METHOD>_ep<i>.json); 0 = none
+    # (<EXPERT_RUN>/students/<kind>/<student>/<METHOD>_ep<i>.json); 0 = none
     REPLAY_EPISODES: int = 5

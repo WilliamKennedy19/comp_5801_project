@@ -16,12 +16,12 @@ TEAM=red_team
 # with the hyperparameters in ../../policy/policy_config/envs/.<ALG>_env
 ALG=vdn
 
-# Which trained run to load (output/<MAP_NAME>/<ALG>/<RUN_ID>); unset = the newest with weights.
+# Which trained run to load, by its folder name (e.g. 2026-11-30_222452); unset = the newest with weights.
 # RUN_ID=
 
-# The folder under output/<MAP_NAME>/ that RUN_ID is looked up in; unset = ALG (blue experts
-# playing red). red_vdn = the VDN networks trained as red against the blue FSM (TRAIN_TEAM=red_team).
-# RUN_FOLDER=red_vdn
+# Which team that network was trained as: blue (a teacher playing red, output/<MAP>/blue/<ALG>/;
+# the default) or red (trained as red against a blue FSM, output/<MAP>/red/<ALG>/vs-<FSM>/).
+# RUN_TEAM=red
 
 # Algorithm whose observation format the policy expects; unset = ALG. Set it for fsm
 # (e.g. OBS_ALG=vdn when the FSM was distilled from a VDN expert).

@@ -39,11 +39,12 @@ class Team:
         return [a for a in names if a.startswith(prefix)]
 
     def load_policy(self, env, policy_cfg: dict, map_name: str, run_id: str | None = None,
-                    greedy: bool = True, fsm=None, alg_dir: str | None = None) -> Policy:
+                    greedy: bool = True, fsm=None, run_team: str | None = None) -> Policy:
         """Build the policy that controls this team, as chosen by model_config.ALG, and set self.policy.
 
         For a trained network (ippo, iql, vdn, qmix, pqn_vdn, transf_qmix, shaq), loads the weights
-        of the run output/<map_name>/<ALG>/<run_id>/ (the newest run with weights if run_id is None).
+        of the run run_id (the newest run with weights if None) among the runs trained as run_team:
+        output/<map_name>/blue/<ALG>/ or output/<map_name>/red/<ALG>/vs-<opponent>/ (see run_dirs.py).
         For "fsm", pass the extracted FSM object as fsm; nothing is loaded from disk.
 
         Args:
@@ -55,8 +56,8 @@ class Team:
             run_id: which training run to load; None for the newest one with trained weights.
             greedy: take the most likely action instead of sampling (only IPPO samples).
             fsm: the FSM controller, when ALG is "fsm".
-            alg_dir: the folder under output/<map_name>/ holding the runs; default ALG
-                (red_<ALG> for a red team trained against the blue FSM).
+            run_team: which team the network was trained as: "blue" (a teacher, the default) or
+                "red" (trained against a blue FSM); default model_config.RUN_TEAM, else "blue".
         """
         alg = self.model_config.ALG
         if alg == "heuristic":
@@ -67,11 +68,11 @@ class Team:
             self.policy = make_policy("fsm", None, env, fsm)
             return self.policy
 
-        alg_dir = alg_dir or alg
-        run_dir = run_dirs.find_run(map_name, alg_dir, run_id)
+        run_team = run_team or self.model_config.RUN_TEAM or "blue"
+        run_dir = run_dirs.find_run(map_name, run_team, alg, run_id)
         if run_dir is None or not (run_dir / run_dirs.WEIGHTS).exists():
             raise FileNotFoundError(
-                f"No trained weights for {alg} on {map_name} in {run_dirs.OUTPUT_DIR / map_name / alg_dir}"
+                f"No trained weights for {alg} on {map_name} in {run_dirs.alg_dir(map_name, run_team, alg)}"
             )
         self.run_dir = run_dir
         print(f"{self.model_config.TEAM}: {alg} weights from {run_dir}")
