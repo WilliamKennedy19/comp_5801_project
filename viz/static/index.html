@@ -55,7 +55,7 @@
         <div><dt><span class="pill m-qbn">qbn</span> Finite-state machine</dt><dd>Quantises the expert's GRU memory into discrete states and its observations into symbols, then builds and minimises a Moore machine (Koul et al., 2019).</dd></div>
       </dl>
     </div>
-    <div class="row-controls"><label>Expert <select id="distill-expert"></select></label></div>
+    <div class="row-controls" id="distill-maps"></div>
     <div class="card"><h3>Students</h3><div id="students-table"></div>
       <p class="note"><strong>Agreement</strong>: how often the student picks the expert's action on held-out expert episodes, choosing only among legal actions
         (for the FSM, <em>closed-loop</em>: it tracks its own state from observations alone).
@@ -102,7 +102,7 @@
       <h2>Interpretable policy</h2>
       <p id="policy-intro">Pick a distilled model. The <strong>FSM</strong> view shows the QBN state machine (states, transitions, the action each state takes);
         the <strong>Tree</strong> view shows the decision tree's rules. Pick the expert, then any student distilled from it
-        (each <code>fsm_distillation.py</code> run is its own student, named by method, time and <code>STUDENT_LABEL</code>).</p>
+        (each <code>fsm_distillation.py</code> run is its own student, named by its kind (e.g. <code>qbn-h4o5</code>: method and QBN sizes), time and optional <code>STUDENT_LABEL</code>).</p>
     </div>
     <div class="row-controls">
       <label>Expert <select id="policy-expert"></select></label>
@@ -117,7 +117,7 @@
       <h2>Stage 4 — Train the red team against the FSM</h2>
       <p>With <code>TRAIN_TEAM=red_team</code>, <code>simulation.py</code> swaps the roles: an FSM extracted in stage 2 plays the blue units,
         and the red units learn (IQL, VDN or QMIX). The FSM runs as its Moore machine network inside the training loop, so it plays exactly
-        as it did in stage 2. Runs are saved to <code>src/output/&lt;map&gt;/red_&lt;alg&gt;/&lt;run&gt;/</code>. Win rates on this tab are <strong>red's</strong>.</p>
+        as it did in stage 2. Runs are saved to <code>src/output/&lt;map&gt;/red/&lt;alg&gt;/vs-&lt;FSM&gt;/&lt;run&gt;/</code>, e.g. <code>vs-blue-qmix-fsm-h5o4</code>. Win rates on this tab are <strong>red's</strong>.</p>
     </div>
     <div class="row-controls" id="red-maps"></div>
     <div class="card"><h3>Red team runs</h3><div id="red-table"></div>

@@ -4,11 +4,13 @@ It only reads files; it never trains or runs SMAX. Start it from the repository 
 
     .venv/bin/python viz/server.py      # http://127.0.0.1:8050
 
-Where it looks (see src/run_dirs.py):
-    output/<map>/<alg>/<run_id>/    (red team runs: output/<map>/red_<alg>/<run_id>/) run.json, train/{weights.safetensors, metrics.csv},
-                                    eval/{summary.json, demos.npz, expert_ep*.json},
-                                    students/<method>_<time>[_label]/{<method>_<alg>_<map>*, <method>_ep*.json}
-                                    (older students sit directly in students/)
+Where it looks (the layout is defined once, in src/run_dirs.py):
+    output/<map>/blue/<alg>/<run>/                  teachers
+    output/<map>/red/<alg>/vs-<opponent>/<run>/     red runs, e.g. vs-blue-qmix-fsm-h5o4
+    <run>/  run.json, train/{weights.safetensors, metrics.csv},
+            eval/{summary.json, demos.npz, expert_ep*.json}, eval_vs_<opponent>/ (the same),
+            students/<kind>/<student>/{<method>_<alg>_<map>*, <method>_ep*.json}
+            (students saved before per-student folders sit directly in students/)
     blue_team_policy/results/{models,demos}, fsm_distillation/results/models   (older layout)
 
 Set SMAX_VIZ_SRC to read a different copy of src/ (same folder layout).
@@ -35,9 +37,14 @@ LEGACY_EXPERT_DIR = SRC / "blue_team_policy" / "results" / "models"
 LEGACY_DEMOS_DIR = SRC / "blue_team_policy" / "results" / "demos"
 LEGACY_STUDENT_DIR = SRC / "fsm_distillation" / "results" / "models"
 
-# TreeStudent must be importable to unpickle tree_<alg>_<map>.pkl (always from this repo's code,
-# even when SMAX_VIZ_SRC points at a copy of the results)
+# TreeStudent must be importable to unpickle tree_<alg>_<map>.pkl, and run_dirs (standard library
+# only) defines the folder layout; both always from this repo's code, even when SMAX_VIZ_SRC points
+# at a copy of the results
 sys.path.insert(0, str(HERE.parent / "src" / "fsm_distillation"))
+sys.path.insert(0, str(HERE.parent / "src"))
+import run_dirs  # noqa: E402
+
+run_dirs.SRC_DIR, run_dirs.OUTPUT_DIR = SRC, OUTPUT_DIR
 
 METHODS = ("bc", "dagger", "tree", "qbn")
 ALGS = ("pqn_vdn", "transf_qmix", "ippo", "iql", "vdn", "qmix", "shaq")
@@ -95,8 +102,21 @@ def inside_src(relpath: str) -> Path:
 
 
 def runs() -> list[Path]:
-    """Every run folder output/<map>/<alg>/<run_id>/, oldest first."""
-    return sorted((p for p in OUTPUT_DIR.glob("*/*/*") if p.is_dir()), key=lambda p: p.name) if OUTPUT_DIR.exists() else []
+    """Every run folder (teachers and red runs), oldest first."""
+    return run_dirs.iter_runs() if OUTPUT_DIR.exists() else []
+
+
+def other_evals(run: Path) -> list[dict]:
+    """The run's evaluations against opponents other than its own: <run>/eval_vs_<opponent>/."""
+    out = []
+    for d in sorted(run.glob("eval_vs_*")):
+        s = read_json(d / "summary.json")
+        if s:
+            out.append({"opponent": d.name.removeprefix("eval_vs_"), "folder": rel(d),
+                        "win_rate": s.get("win_rate"), "episodes": s.get("episodes"),
+                        "mean_length": s.get("mean_episode_length"),
+                        "opponent_run": s.get("opponent_run") or s.get("enemy_run")})
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -137,16 +157,21 @@ def metrics(path: Path) -> dict | None:
 
 def fsm_ref(path: str | None) -> dict | None:
     """The extracted FSM a red run trained against, from the _qbn.pt path in its run.json:
-    the student's id as /api/students gives it, plus the blue expert's map, algorithm and run."""
+    the student's id as /api/students gives it, plus the teacher's map, algorithm and run and the
+    student's kind (qbn-h5o4) and folder name."""
     if not path:
         return None
-    parts = Path(path).parts
-    if "output" not in parts:
+    where = run_dirs.parse_path(path)
+    if not where.get("run"):
         return {"path": path}
-    relparts = parts[parts.index("output"):]  # output/<map>/<alg>/<run>/students/[<student>/]<file>
-    folder, stem = "/".join(relparts[:-1]), relparts[-1].removesuffix("_qbn.pt")
-    return {"path": path, "id": f"{folder}/{stem}", "map": relparts[1], "alg": relparts[2],
-            "run_id": relparts[3], "student_id": relparts[5] if len(relparts) > 6 else None}
+    file = run_dirs.resolve_run_path(path)
+    stem = file.name.removesuffix("_qbn.pt")
+    try:
+        folder = rel(file.parent)
+    except ValueError:  # reached through a symlink from outside src/
+        folder = rel(file.parent.resolve())
+    return {"path": path, "id": f"{folder}/{stem}", "map": where["map"], "alg": where["alg"],
+            "run_id": where["run"], "kind": where["kind"], "student_id": where["student"]}
 
 
 def expert_entries() -> list[dict]:
@@ -161,11 +186,13 @@ def expert_entries() -> list[dict]:
         if not weights.exists() and not csv_path.exists():
             continue  # e.g. a folder holding only student replays
         summary = read_json(run / "eval" / "summary.json")
-        red = info.get("team") == "red_team" or run.parent.name.startswith("red_")
+        where = run_dirs.parse_path(run)
+        red = where["team"] == "red"
         out.append({
-            "id": rel(run), "alg": info.get("alg") or run.parent.name.removeprefix("red_"),
+            "id": rel(run), "alg": where["alg"],
             "team": "red_team" if red else "blue_team",
-            "map": run.parent.parent.name, "run_id": run.name,
+            "map": where["map"], "run_id": run.name, "opponent": where["opponent"] or "heuristic",
+            "other_evals": other_evals(run),
             "label": info.get("label") or ("imported" if info.get("imported_from") else ""),
             "status": info.get("status", "trained" if weights.exists() else "unknown"),
             "started": info.get("started"), "finished": info.get("finished"),
@@ -249,15 +276,17 @@ def demos(path: str):
 STUDENT_SUFFIXES = ("_metrics.json", "_fsm.json", "_qbn.pt", "_rules.txt", ".zip", ".pkl")
 
 
-def student_dirs() -> list[tuple[Path, str | None, str | None]]:
-    """(folder, run_id, student_id) for every place students are saved: each run's
-    students/<method>_<time>[_label]/ folders (student_id = that folder's name), plus students
-    saved directly in students/ or the legacy folder before per-student folders existed."""
+def student_dirs() -> list[tuple[Path, str | None, str | None, str | None]]:
+    """(folder, run_id, kind, student_id) for every place students are saved: each teacher's
+    students/<kind>/<student>/ folders (student_id = that folder's name), plus students saved
+    directly in students/ or the legacy folder before per-student folders existed."""
     dirs = []
-    for parent, run_id in [(r / "students", r.name) for r in runs()] + [(LEGACY_STUDENT_DIR, None)]:
-        if parent.is_dir():
-            dirs.append((parent, run_id, None))
-            dirs += [(d, run_id, d.name) for d in sorted(parent.iterdir()) if d.is_dir()]
+    for r in run_dirs.iter_runs("blue") if OUTPUT_DIR.exists() else []:
+        if (r / run_dirs.STUDENTS).is_dir():
+            dirs.append((r / run_dirs.STUDENTS, r.name, None, None))
+            dirs += [(d, r.name, d.parent.name, d.name) for d in run_dirs.iter_students(r)]
+    if LEGACY_STUDENT_DIR.is_dir():
+        dirs.append((LEGACY_STUDENT_DIR, None, None, None))
     return dirs
 
 
@@ -265,7 +294,7 @@ def student_dirs() -> list[tuple[Path, str | None, str | None]]:
 def students():
     """Every distilled student, grouped by <method>_<alg>_<map>, with its saved metrics."""
     out = []
-    for folder, run_id, student_id in student_dirs():
+    for folder, run_id, kind, student_id in student_dirs():
         groups: dict[str, dict] = {}
         for path in sorted(folder.iterdir()):
             stem = next((path.name.removesuffix(s) for s in STUDENT_SUFFIXES if path.name.endswith(s)), None)
@@ -275,7 +304,7 @@ def students():
             groups.setdefault(stem, {"stem": stem, "method": method, "files": []})["files"].append(path.name)
         for stem, g in groups.items():
             g["alg"], g["map"] = split_stem(stem.split("_", 1)[1])
-            g.update({"dir": rel(folder), "run_id": run_id, "student_id": student_id,
+            g.update({"dir": rel(folder), "run_id": run_id, "kind": kind, "student_id": student_id,
                       "id": f"{rel(folder)}/{stem}",
                       "has_tree": f"{stem}.pkl" in g["files"], "has_fsm": f"{stem}_fsm.json" in g["files"]})
             m = read_json(folder / f"{stem}_metrics.json")
@@ -329,7 +358,7 @@ def tree(dir: str, stem: str):
 
 
 # ---------------------------------------------------------------------------
-# Replays (output/<map>/<alg>/<run_id>/{eval,students}/*.json)
+# Replays (<run>/{eval,eval_vs_*}/*.json and <run>/students/<kind>/<student>/*.json)
 # ---------------------------------------------------------------------------
 
 
@@ -345,16 +374,17 @@ def _replay_meta(path: str, mtime: float) -> dict | None:
 def replays():
     """Every saved replay, newest run first."""
     out = []
-    # <run>/{eval,students}/*.json, and <run>/students/<student_id>/*.json
-    paths = [*OUTPUT_DIR.glob("*/*/*/*/*.json"), *OUTPUT_DIR.glob("*/*/*/students/*/*.json")] \
-        if OUTPUT_DIR.exists() else []
-    for path in paths:
-        meta = _replay_meta(str(path), path.stat().st_mtime)
-        if meta is None:
-            continue
-        parts = path.relative_to(OUTPUT_DIR).parts
-        out.append({"team": "blue_team", **meta, "path": rel(path), "alg_dir": parts[1], "run": parts[2],
-                    "folder": "/".join(parts[3:-1])})
+    for run in runs():
+        # alg_dir: the run's place, e.g. blue/qmix or red/vdn/vs-blue-qmix-fsm-h5o4
+        where, alg_dir = run_dirs.parse_path(run), "/".join(run.relative_to(OUTPUT_DIR).parts[1:-1])
+        paths = [*run.glob("eval*/*.json"), *run.glob("students/*.json"), *run.glob("students/*/*/*.json")]
+        for path in paths:
+            meta = _replay_meta(str(path), path.stat().st_mtime)
+            if meta is None:
+                continue
+            out.append({"team": "red_team" if where["team"] == "red" else "blue_team", **meta,
+                        "path": rel(path), "map": where["map"], "alg_dir": alg_dir, "run": run.name,
+                        "folder": path.parent.relative_to(run).as_posix()})
     return sorted(out, key=lambda r: (r["run"], r["folder"], -r.get("episode", 0)), reverse=True)
 
 

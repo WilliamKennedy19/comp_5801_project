@@ -211,6 +211,9 @@ canvas.map { width: 100%; aspect-ratio: 1; background: var(--map-bg); border: 1p
 .expert-name { font-weight: 600; } .expert-run { color: var(--text-2); }
 .expert-count, .expert-best { color: var(--text-2); text-align: right; font-variant-numeric: tabular-nums; }
 .expert-row .table-wrap { padding: 0 12px 10px; border-top: 1px solid var(--grid); }
+.expert-row .teacher-tabs { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; padding: 10px 12px; border-top: 1px solid var(--grid);
+  color: var(--text-3); font-size: 13px; }
+.expert-row .teacher-tabs .seg button .n { color: inherit; opacity: .75; }
 @media (max-width: 800px) { .expert-row > summary { grid-template-columns: 16px 1fr auto; } .expert-methods, .expert-best { display: none; } }
 
 /* Training-history chart: toggleable metric chips */
