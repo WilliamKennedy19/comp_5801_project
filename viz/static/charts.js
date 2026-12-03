@@ -1,5 +1,5 @@
-// Small SVG chart helpers: a multi-series line chart with crosshair tooltip, and horizontal bars.
-// Colors are CSS custom properties (e.g. "var(--s1)") so they follow light/dark mode.
+// SVG chart helpers: a multi-series line chart with a crosshair tooltip, horizontal bars, and the
+// training-history chart. Colors are CSS custom properties (e.g. "var(--s1)") and follow the theme.
 
 const SVGNS = "http://www.w3.org/2000/svg";
 
@@ -92,7 +92,7 @@ function lineChart(container, series, opts = {}) {
   svgEl("line", { x1: m.l, x2: W - m.r, y1: H - m.b, y2: H - m.b }, axis);
   if (opts.xLabel) svgEl("text", { x: (m.l + W - m.r) / 2, y: H - 2, "text-anchor": "middle" }, axis).textContent = opts.xLabel;
 
-  // Reference lines: opts.refs = [{ y, label }], dashed and labelled at the left
+  // Reference lines: opts.refs = [{ y, label }], dashed and labelled on the left.
   for (const ref of opts.refs || []) {
     if (ref.y == null || ref.y < yMin || ref.y > yMax) continue;
     svgEl("line", { x1: m.l, x2: W - m.r, y1: py(ref.y), y2: py(ref.y),
@@ -118,7 +118,7 @@ function lineChart(container, series, opts = {}) {
     if (li != null) ends.push({ s, y: py(s.y[li]), x: px(s.x[li]) });
   }
 
-  // Direct labels at line ends (<= 4 series), nudged apart so they don't overlap
+  // Labels at line ends (up to 4 series), offset so that they do not overlap.
   if (series.length > 1 && series.length <= 4) {
     ends.sort((a, b) => a.y - b.y);
     for (let i = 1; i < ends.length; i++) ends[i].y = Math.max(ends[i].y, ends[i - 1].y + 13);
@@ -127,7 +127,7 @@ function lineChart(container, series, opts = {}) {
     }
   }
 
-  // Crosshair + tooltip
+  // Crosshair and tooltip.
   const cross = svgEl("line", { y1: m.t, y2: H - m.b, style: "stroke:var(--text-3);stroke-dasharray:3 3", visibility: "hidden" }, svg);
   const dots = series.map(s => svgEl("circle", { r: 4.5, style: `fill:${s.color};stroke:var(--surface);stroke-width:2`, visibility: "hidden" }, svg));
   const hit = svgEl("rect", { x: m.l, y: m.t, width: W - m.l - m.r, height: H - m.t - m.b, fill: "transparent" }, svg);
@@ -188,7 +188,7 @@ function historyChart(container, phases, series, opts = {}) {
   const px = x => m.l + (x - xMin) / (xMax - xMin) * (W - m.l - m.r);
   const plotB = H - m.b, plotT = m.t;
 
-  // Loss axis: linear or log over the visible loss values
+  // Loss axis: linear or logarithmic over the visible loss values.
   const lossVals = series.filter(s => s.axis === "loss").flatMap(s => s.y).filter(v => v != null && (!opts.logLoss || v > 0));
   const log = opts.logLoss && lossVals.length;
   const tf = v => log ? Math.log10(v) : v;
@@ -203,7 +203,7 @@ function historyChart(container, phases, series, opts = {}) {
   const py = (s, v) => s.axis === "pct" ? pyPct(v) : pyLoss(v);
   const lossFmt = v => log ? (Math.abs(v) < 0.01 ? v.toExponential(0) : String(+v.toPrecision(2))) : fmt.num(v);
 
-  // Phase bands, alternating shades, labelled at the top
+  // Phase bands in alternating shades, labelled at the top.
   const bands = svgEl("g", {}, svg);
   phases.forEach((p, i) => {
     svgEl("rect", { x: px(p.x0), y: plotT, width: Math.max(px(p.x1) - px(p.x0), 1), height: plotB - plotT,
@@ -249,7 +249,7 @@ function historyChart(container, phases, series, opts = {}) {
       { cx: px(x), cy: py(s, s.y[i]), r: 3, style: `fill:${s.color};stroke:var(--surface);stroke-width:1.5` }, lines));
   }
 
-  // Crosshair + tooltip: the nearest point of each series, with the phase under the cursor
+  // Crosshair and tooltip: the nearest point of each series and the phase under the cursor.
   const cross = svgEl("line", { y1: plotT, y2: plotB, style: "stroke:var(--text-3);stroke-dasharray:3 3", visibility: "hidden" }, svg);
   const dots = series.map(s => svgEl("circle", { r: 4.5, style: `fill:${s.color};stroke:var(--surface);stroke-width:2`, visibility: "hidden" }, svg));
   const hit = svgEl("rect", { x: m.l, y: plotT, width: W - m.l - m.r, height: plotB - plotT, fill: "transparent" }, svg);
@@ -259,7 +259,7 @@ function historyChart(container, phases, series, opts = {}) {
     const xv = xMin + (mx - m.l) / (W - m.l - m.r) * (xMax - xMin);
     cross.setAttribute("x1", mx); cross.setAttribute("x2", mx); cross.setAttribute("visibility", "visible");
     const phase = phases.find(p => xv >= p.x0 && xv <= p.x1);
-    const span = (xMax - xMin) / 40;  // only show points near the cursor
+    const span = (xMax - xMin) / 40;  // show only points near the cursor
     const rows = series.map((s, k) => {
       let best = -1;
       s.x.forEach((x, i) => { if (s.y[i] != null && (best < 0 || Math.abs(x - xv) < Math.abs(s.x[best] - xv))) best = i; });

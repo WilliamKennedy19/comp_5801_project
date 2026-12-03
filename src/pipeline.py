@@ -1,13 +1,13 @@
-"""The whole pipeline in one command (from rl_fsm/):
+"""Run the full pipeline (from rl_fsm/):
 
     python src/pipeline.py
 
-1. simulation.py: train the blue team's policy and/or evaluate it (saving the demos), as TRAIN and
-   EVALUATE in .sim_env say.
-2. fsm_distillation.py: distil the run step 1 trained or evaluated into the student chosen by
-   METHOD in .fsm_env. The run is handed over directly, so EXPERT_RUN in .fsm_env is ignored here.
+1. simulation.py trains and/or evaluates the blue team (saving demonstrations), according to TRAIN
+   and EVALUATE in .sim_env.
+2. fsm_distillation.py distils that run into the student selected by METHOD in .fsm_env. The run
+   is passed directly, so EXPERT_RUN is ignored.
 
-With TRAIN_TEAM=red_team there is no blue expert to distil, so only step 1 runs.
+With TRAIN_TEAM=red_team there is no blue teacher to distil, and only step 1 runs.
 """
 
 from simulation.simulation import Simulation

@@ -1,20 +1,20 @@
-"""Route 1: extract a finite-state machine from the expert's recurrent memory.
+"""Extraction of a finite-state machine from the teacher's recurrent memory.
 
 Follows Koul, Greydanus & Fern (2019), "Learning Finite State Representations of Recurrent
 Policy Networks":
 
-1. Quantised bottleneck networks (QBNs) are autoencoders whose bottleneck units can only take
-   the values -1, 0 or +1. One QBN compresses the expert's GRU hidden state, another the
-   observation, so each becomes a short discrete code.
-2. Each distinct hidden-state code is an FSM state; each distinct observation code is an input
-   symbol. Replaying the expert's trajectories gives the transitions
-   (state at t-1, observation symbol at t) -> state at t, and the actions taken in each state.
+1. Quantised bottleneck networks (QBNs) are autoencoders whose bottleneck units take only the
+   values -1, 0 and +1. One QBN compresses the teacher's GRU hidden state and another the
+   observation, giving each a short discrete code.
+2. Each distinct hidden-state code is an FSM state and each distinct observation code an input
+   symbol. Replaying the teacher's trajectories yields the transitions
+   (state at t-1, symbol at t) -> state at t, and the actions taken in each state.
 3. States with the same action and equivalent transitions are merged (Moore-machine
-   minimisation), giving a smaller machine that behaves identically on the observed data.
+   minimisation), giving a smaller machine with identical behaviour on the observed data.
 
-The result is a Moore machine: the action depends only on the current state. In SMAX the chosen
-action must also be legal, so each state keeps its actions ranked by how often the expert used
-them there, and acts with the highest-ranked legal one.
+The result is a Moore machine: the action depends only on the current state. Because SMAX actions
+must be legal, each state ranks its actions by how often the teacher used them there and takes the
+highest-ranked legal action.
 """
 
 from collections import Counter, defaultdict
@@ -29,34 +29,48 @@ from torch import nn
 # ---------------------------------------------------------------------------
 
 
-def ternary(x: th.Tensor) -> th.Tensor:
-    """Quantise to {-1, 0, +1}, passing gradients straight through tanh."""
+QUANTISERS = ("tanh", "koul")
+
+
+def ternary(x: th.Tensor, quantiser: str = "tanh") -> th.Tensor:
+    """Quantise to {-1, 0, +1} by rounding a bounded activation, with a straight-through gradient
+    (the rounding is treated as the identity).
+
+    quantiser: "tanh" uses tanh(x); "koul" uses 1.5 tanh(x) + 0.5 tanh(-3x) (Koul et al., 2019,
+    section 4.1), which is flat around x = 0. fsm_ally_env.JaxMMNFSM has the same functions in JAX.
+    """
     soft = th.tanh(x)
+    if quantiser == "koul":
+        soft = 1.5 * soft + 0.5 * th.tanh(-3 * x)
     return soft + (th.round(soft) - soft).detach()
 
 
 class QBN(nn.Module):
     """Autoencoder with a ternary bottleneck of latent_dim units."""
 
-    def __init__(self, in_dim: int, latent_dim: int, width: int, bounded_output: bool):
+    def __init__(self, in_dim: int, latent_dim: int, width: int, bounded_output: bool,
+                 quantiser: str = "tanh"):
         super().__init__()
+        if quantiser not in QUANTISERS:
+            raise ValueError(f"Unknown quantiser {quantiser!r}; expected one of {QUANTISERS}")
+        self.quantiser = quantiser
         self.encoder = nn.Sequential(
             nn.Linear(in_dim, width), nn.Tanh(), nn.Linear(width, latent_dim)
         )
         decoder = [nn.Linear(latent_dim, width), nn.Tanh(), nn.Linear(width, in_dim)]
-        if bounded_output:  # GRU hidden states lie in (-1, 1)
+        if bounded_output:  # GRU hidden states lie in (-1, 1).
             decoder.append(nn.Tanh())
         self.decoder = nn.Sequential(*decoder)
 
     def encode(self, x: th.Tensor) -> th.Tensor:
-        return ternary(self.encoder(x))
+        return ternary(self.encoder(x), self.quantiser)
 
     def forward(self, x: th.Tensor) -> th.Tensor:
         return self.decoder(self.encode(x))
 
 
 class ActionHead(nn.Module):
-    """Predicts the expert's action from a ternary code, masking illegal actions."""
+    """Predicts the teacher's action from a ternary code, masking illegal actions."""
 
     def __init__(self, latent_dim: int, n_actions: int, width: int = 64):
         super().__init__()
@@ -68,13 +82,12 @@ class ActionHead(nn.Module):
 
 def action_loss(logits: th.Tensor, acts: th.Tensor, avail: th.Tensor,
                 expert_q: th.Tensor | None = None, temperature: float = 0.0) -> th.Tensor:
-    """Loss for imitating the expert's choice from masked logits (illegal actions at -1e9).
+    """Imitation loss on masked logits (illegal actions at -1e9).
 
-    temperature <= 0 (or no expert_q): cross-entropy to the expert's action, so every wrong action
-    costs the same. temperature > 0: cross-entropy to softmax(expert_q / temperature) over the legal
-    actions, so the cost of an action grows with the Q-value it gives up. Near-tied actions share
-    the target (picking either is cheap); an action far below the best gets almost no target mass.
-    expert_q is in units of the typical Q gap (ExpertQ in mmn.py), so temperature is unitless.
+    temperature <= 0 (or no expert_q): cross-entropy to the teacher's action, so all wrong actions
+    cost the same. temperature > 0: cross-entropy to softmax(expert_q / temperature) over legal
+    actions, so an action's cost increases with the Q-value it forgoes; near-ties share the target.
+    expert_q is in units of the typical Q gap (ExpertQ in mmn.py), so temperature is dimensionless.
     """
     if expert_q is None or temperature <= 0:
         return nn.functional.cross_entropy(logits, acts)
@@ -83,7 +96,7 @@ def action_loss(logits: th.Tensor, acts: th.Tensor, avail: th.Tensor,
 
 
 def q_regret(choice: th.Tensor, expert_q: th.Tensor, avail: th.Tensor) -> th.Tensor:
-    """Per row: the expert's best legal Q-value minus its Q-value of the chosen action (>= 0)."""
+    """Return, per row, the teacher's best legal Q-value minus its Q-value for the chosen action (>= 0)."""
     best = expert_q.masked_fill(~avail, -1e9).max(dim=-1).values
     return best - expert_q.gather(-1, choice.unsqueeze(-1)).squeeze(-1)
 
@@ -104,28 +117,27 @@ def train_qbn(
     on_epoch=None,
     q_targets: tuple[np.ndarray, np.ndarray] | None = None,
     temperature: float = 0.0,
+    quantiser: str = "tanh",
 ) -> tuple[QBN, float, ActionHead | None, dict]:
     """Train a QBN to reconstruct x (mean squared error).
 
-    With action_weight > 0 and actions = (train, val) demo dicts ("acts", "avail"), a small head
-    also learns to predict the expert's action from the code, adding
-    action_weight * cross-entropy to the loss. This makes the code keep what the expert decides,
-    not just what its input looks like: inputs where the expert acts differently get different
-    codes, and the head is discarded afterwards.
+    With action_weight > 0 and actions = (train, val) demonstration dicts ("acts", "avail"), a small
+    head also predicts the teacher's action from the code, adding action_weight * cross-entropy to
+    the loss. Inputs on which the teacher acts differently then receive different codes. The head
+    is discarded after training.
 
-    q_targets = (train, val) arrays of the expert's Q-values per row (in units of the typical Q
-    gap) with temperature > 0: the head's loss is Q-weighted (see action_loss), so codes need only
-    separate memories whose actions differ by a lot of Q-value.
+    q_targets = (train, val) arrays of the teacher's Q-values per row (in units of the typical Q
+    gap), with temperature > 0, make the head's loss Q-weighted (see action_loss).
 
-    on_epoch(epoch, metrics): called after every epoch with "train_mse", "val_mse" and, with the
-    action head, "train_ce", "val_action_acc" and (with q_targets) "val_q_regret" (printed every
-    10 epochs).
+    on_epoch(epoch, metrics) is called after every epoch with "train_mse", "val_mse" and, with the
+    action head, "train_ce", "val_action_acc" and (with q_targets) "val_q_regret"; metrics are
+    printed every 10 epochs.
 
     Returns:
-        tuple: (qbn, validation MSE, action head or None, the head's last validation metrics:
+        tuple: (qbn, validation MSE, action head or None, the head's final validation metrics
         {"val_action_acc", "val_q_regret"}, empty without a head).
     """
-    qbn = QBN(x_train.shape[1], latent_dim, width, bounded_output).to(device)
+    qbn = QBN(x_train.shape[1], latent_dim, width, bounded_output, quantiser).to(device)
     head = None
     params = list(qbn.parameters())
     if action_weight > 0 and actions is not None:
@@ -181,8 +193,8 @@ def train_qbn(
 @th.no_grad()
 def head_accuracy(qbn: QBN, head: ActionHead, x: np.ndarray, demos: dict, device: th.device,
                   expert_q: np.ndarray | None = None) -> dict:
-    """How often the action head, reading only the code, picks the expert's action
-    ("val_action_acc"), and with expert_q the mean Q-value it gives up ("val_q_regret")."""
+    """Return how often the action head, from the code alone, selects the teacher's action
+    ("val_action_acc") and, with expert_q, the mean Q-value forgone ("val_q_regret")."""
     x_t = th.tensor(x, dtype=th.float32, device=device)
     avail = th.tensor(demos["avail"], dtype=th.bool, device=device)
     pred = head(qbn.encode(x_t), avail).argmax(dim=1)
@@ -210,7 +222,7 @@ def encode(qbn: QBN, x: np.ndarray, device: th.device, batch_size: int = 8192) -
 
 
 class CodeBook:
-    """Assigns an integer id to each distinct code seen in training."""
+    """Assigns an integer ID to each distinct code seen in training."""
 
     def __init__(self, codes: np.ndarray):
         self.codes = np.unique(codes, axis=0)
@@ -220,12 +232,12 @@ class CodeBook:
         return len(self.codes)
 
     def nearest(self, code: np.ndarray, candidates: np.ndarray | None = None) -> int:
-        """Id of the known code (optionally among candidates) differing in the fewest units."""
+        """Return the ID of the known code (optionally among candidates) differing in the fewest units."""
         ids = np.arange(len(self.codes)) if candidates is None else candidates
         return int(ids[(self.codes[ids] != code).sum(axis=1).argmin()])
 
     def lookup(self, codes: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """(ids, unseen): codes never seen in training map to the nearest known code."""
+        """Return (ids, unseen); codes not seen in training map to the nearest known code."""
         ids = np.empty(len(codes), dtype=np.int64)
         unseen = np.zeros(len(codes), dtype=bool)
         for i, c in enumerate(codes):
@@ -238,7 +250,7 @@ class CodeBook:
 
 
 def code_str(code: np.ndarray) -> str:
-    """e.g. [1, 0, -1] -> "+0-"."""
+    """Format a code as a string, e.g. [1, 0, -1] -> "+0-"."""
     return "".join("+" if v > 0 else "-" if v < 0 else "0" for v in code)
 
 
@@ -248,7 +260,7 @@ def code_str(code: np.ndarray) -> str:
 
 
 def trajectories(demos: dict) -> list[np.ndarray]:
-    """Row indices of each (episode, agent) trajectory, in time order."""
+    """Return the row indices of each (episode, agent) trajectory in time order."""
     unit = demos["episode"].astype(np.int64) * 10_000 + demos["agent"]
     order = np.lexsort((demos["step"], unit))
     breaks = np.flatnonzero(np.diff(unit[order])) + 1
@@ -264,12 +276,12 @@ def build_fsm(
     n_states: int,
     n_actions: int,
 ) -> tuple[dict, dict, np.ndarray, float]:
-    """Count transitions and actions along the expert's trajectories.
+    """Count transitions and actions along the teacher's trajectories.
 
     Returns:
-        tuple: (table {(state, obs_symbol): next_state}, using the most frequent next state;
-            visits {(state, obs_symbol): times seen}; action_counts (n_states, n_actions);
-            determinism: the fraction of observed transitions that agree with the table).
+        tuple: (table {(state, symbol): next_state} using the most frequent next state;
+            visits {(state, symbol): count}; action_counts (n_states, n_actions);
+            determinism, the fraction of observed transitions that agree with the table).
     """
     next_counts = defaultdict(Counter)
     action_counts = np.zeros((n_states, n_actions), dtype=np.int64)
@@ -289,11 +301,11 @@ def build_fsm(
 def minimise(table: dict, outputs: np.ndarray) -> np.ndarray:
     """Merge equivalent states of a (partial) Moore machine by partition refinement.
 
-    Two states are equivalent if they output the same action and, for every observation
-    symbol, both have no transition or both move to equivalent states.
+    Two states are equivalent if they output the same action and, for every symbol, either both
+    lack a transition or both move to equivalent states.
 
     Returns:
-        np.ndarray: block[state] = id of the merged state it belongs to.
+        np.ndarray: block[state], the ID of the merged state containing it.
     """
     outgoing = defaultdict(list)
     for (s, o), nxt in table.items():
@@ -319,12 +331,12 @@ def minimise(table: dict, outputs: np.ndarray) -> np.ndarray:
 
 
 class FSMPolicy:
-    """Runs the extracted FSM, one current state per agent.
+    """Runs the extracted FSM with one current state per agent.
 
-    Each step: encode the observation into a symbol, follow the transition from the current
-    state, and act with the new state's most frequent legal action. Unseen
-    (state, symbol) pairs follow the state's transition for the most similar known symbol, or
-    stay in the same state if it has none; both cases count as fallbacks.
+    Each step encodes the observation into a symbol, follows the transition from the current
+    state and takes the new state's most frequent legal action. An unseen (state, symbol) pair
+    follows the state's transition for the most similar known symbol, or keeps the state if it
+    has none; both cases count as fallbacks.
     """
 
     def __init__(
@@ -347,7 +359,7 @@ class FSMPolicy:
             outgoing[s].append(o)
         self.outgoing = {s: np.array(sorted(os)) for s, os in outgoing.items()}
 
-        # Actions per state, most frequent first; global ranking as a fallback
+        # Actions per state, most frequent first; the global ranking is the fallback.
         self.ranked = [
             [a for a in np.argsort(-counts, kind="stable") if counts[a] > 0] for counts in action_counts
         ]
@@ -358,7 +370,7 @@ class FSMPolicy:
         self.fallbacks = 0
 
     def reset(self):
-        """Start a new episode: every agent returns to the start state on its next step."""
+        """Start a new episode: each agent returns to the start state on its next step."""
         self.state = None
 
     def transition(self, s: int, o: int, code: np.ndarray) -> int:
@@ -378,7 +390,7 @@ class FSMPolicy:
         return int(np.flatnonzero(avail)[0])
 
     def __call__(self, obs_batch: np.ndarray, avail_batch: np.ndarray) -> np.ndarray:
-        """Student interface used by Simulation's episode runner."""
+        """Student interface used by the episode runner."""
         codes = encode(self.obs_qbn, obs_batch.reshape(len(obs_batch), -1), self.device)
         obs_ids, _ = self.obs_book.lookup(codes)
         if self.state is None:
@@ -391,7 +403,7 @@ class FSMPolicy:
 
 
 # ---------------------------------------------------------------------------
-# Offline evaluation on held-out expert trajectories
+# Offline evaluation on held-out teacher trajectories
 # ---------------------------------------------------------------------------
 
 
@@ -402,17 +414,17 @@ def evaluate_offline(
     obs_ids: np.ndarray,
     obs_codes: np.ndarray,
 ) -> dict[str, float]:
-    """Compare the FSM's actions with the expert's along the expert's own trajectories.
+    """Compare the FSM's actions with the teacher's along the teacher's trajectories.
 
     Args:
-        state_ids: each row's FSM state from the expert's actual hidden state (after merging).
-        obs_ids / obs_codes: each row's observation symbol and code.
+        state_ids: each row's FSM state from the teacher's hidden state (after merging).
+        obs_ids, obs_codes: each row's observation symbol and code.
 
     Returns:
-        dict: "teacher_forced_accuracy" (state taken from the expert's hidden state, so this
-            measures only the state -> action rule), "closed_loop_accuracy" (the FSM tracks its
-            own state from the observations alone, as when it plays), and "fallback_rate"
-            (fraction of closed-loop steps whose (state, symbol) pair was never seen).
+        dict: "teacher_forced_accuracy" (state from the teacher's hidden state, measuring only the
+            state-to-action rule), "closed_loop_accuracy" (the FSM tracks its own state from the
+            observations, as in play) and "fallback_rate" (fraction of closed-loop steps with an
+            unseen (state, symbol) pair).
     """
     acts, avail = demos["acts"], demos["avail"]
     teacher = np.array([policy.choose(s, a) for s, a in zip(state_ids, avail)])

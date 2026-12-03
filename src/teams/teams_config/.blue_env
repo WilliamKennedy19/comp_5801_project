@@ -1,35 +1,32 @@
-# Blue team settings (SMAX's "ally" units): which policy controls blue. This file is always blue,
-# whichever team learns (TRAIN_TEAM in .sim_env). The policy's own parameters (hyperparameters,
-# network sizes, training budget) are in ../../policy/policy_config/envs/, the environment, map,
-# seed and evaluation settings in ../../simulation/simulation_config/.sim_env, and red's in .red_env.
+# Blue team (SMAX allies): the policy that controls blue, whichever team is learning.
+# Policy hyperparameters: ../../policy/policy_config/envs/. Environment, map, seed and evaluation:
+# ../../simulation/simulation_config/.sim_env. Red team: .red_env.
 
-# Which side of the battle this team plays.
+# Side of the battle.
 TEAM=blue_team
 
-# Policy that controls the team; selects its settings file in ../policy/envs/:
+# Controlling policy (selects ../../policy/policy_config/envs/.<ALG>_env):
 #   ippo         independent PPO
 #   iql          independent Q-learning
-#   vdn          value decomposition: Q_tot = sum Q_i
+#   vdn          value decomposition (Q_tot = sum of Q_i)
 #   qmix         monotonic mixing network over Q_i
-#   pqn_vdn      VDN without replay buffer/target net
-#   transf_qmix  transformer agents + transformer mixer
+#   pqn_vdn      VDN without replay buffer or target network
+#   transf_qmix  transformer agents and mixer
 #   shaq         Shapley-value credit assignment
-#   fsm          an extracted FSM (FSM_PATH below); plays blue while red learns
-#                (TRAIN_TEAM=red_team in .sim_env)
-# With TRAIN_TEAM=red_team, blue is red's opponent: fsm (red trains or is evaluated against the
-# FSM) or a trained network such as vdn (red is evaluated against it; RUN_ID below; TRAIN=False)
-ALG=qmix
+#   fsm          an extracted FSM (FSM_PATH); used as red's opponent
+# With TRAIN_TEAM=red_team, blue is red's opponent: fsm (training or evaluation) or a trained
+# network (evaluation only, TRAIN=False, with RUN_ID).
+ALG=iql
 
-# Blue's trained run when it is a network playing red's opponent, by its folder name in
-# output/<MAP>/blue/<ALG>/ (e.g. 2026-11-26_185017; unset = newest). Ignored when ALG=fsm.
-RUN_ID=20261126-185017_baseline
+# Run to load when blue is a trained network playing against red, by folder name in
+# output/<MAP>/blue/<ALG>/ (unset: newest). Ignored when ALG=fsm.
+# RUN_ID=2026-11-26_185017
 
-# ALG=fsm: the FSM's student folder, output/<MAP>/blue/<ALG>/<run>/students/qbn-h<H>o<O>/<student>
-# (or its _qbn.pt), relative to src/. Red's runs are filed under it (red/<ALG>/vs-blue-<ALG>-fsm-h<H>o<O>/).
-# Must be an MMN FSM
-# (QBN_MMN=True) extracted on the same map. This one: qbn-1-2 of 20 Nov 2026 20:18:53, from the
-# VDN expert on 3m (run 20261119-202654_baseline); 0.76 win rate against the heuristic.
-FSM_PATH=output/3m/qmix/20261126-185017_baseline/students/qbn_20261126-192414_qbn-1-2
+# ALG=fsm: the FSM's student folder (or its _qbn.pt file), relative to src/:
+# output/<MAP>/blue/<ALG>/<run>/students/qbn-h<H>o<O>/<student>. Red runs against it are stored
+# under red/<ALG>/vs-blue-<ALG>-fsm-h<H>o<O>/. Must be an MMN FSM (QBN_MMN=True) for the same map.
+# Current: qbn-h5o4 of 2026-11-26_192414, QMIX teacher on 3m (run 2026-11-26_185017); 0.69 win rate against the heuristic.
+FSM_PATH=output/2s3z/blue/vdn/2026-11-29_223102/students/qbn-h4o5/2026-11-30_083635
 
-# The expert the FSM was distilled from (for reference; its observation format)
-OBS_ALG=vdn
+# Algorithm whose observation format the policy expects (for an FSM, its teacher's algorithm).
+# OBS_ALG=vdn

@@ -1,10 +1,10 @@
-// SMAX Pipeline Viewer: tabs for the blue-team expert, distillation, the interpretable policy
-// (QBN FSM or decision tree) and episode replays. All data comes from server.py's /api routes.
+// SMAX Pipeline Viewer: tabs for the blue teacher, distillation, the interpretable policy (QBN FSM
+// or decision tree), the red team and episode replays. All data is served by server.py's /api routes.
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const api = path => fetch(path).then(r => r.ok ? r.json() : Promise.reject(new Error(`${path}: ${r.status}`)));
 
-// Fixed color assignment: an entity keeps its color whatever else is shown.
+// Fixed color assignment: each entity keeps its color regardless of what else is shown.
 const METHOD_COLOR = { bc: "var(--s1)", dagger: "var(--s2)", tree: "var(--s3)", qbn: "var(--s7)" };
 const actCategory = name => name.startsWith("attack") ? "attack" : name === "stop" ? "stop" : "move";
 const ACT_COLOR = { move: "var(--s1)", attack: "var(--s2)", stop: "var(--s3)" };
@@ -27,7 +27,7 @@ const state = {
   redOpen: new Set(),   // "<map>|<alg>" rows expanded in the red runs table
   redOpponent: {},      // "<map>|<alg>" -> the FSM opponent whose sub-tab is selected in that row
 };
-// Each expert run on a map keeps one color (by its position in that map's run list)
+// Each teacher run on a map keeps one color, determined by its position in that map's run list.
 const mapRuns = map => state.experts.filter(e => e.map === map);
 const runColor = e => `var(--s${mapRuns(e.map).indexOf(e) % 8 + 1})`;
 
@@ -39,7 +39,7 @@ function showTab(name) {
   document.querySelectorAll(".tabs button").forEach(b => b.classList.toggle("active", b.dataset.tab === name));
   document.querySelectorAll(".tab").forEach(s => s.classList.toggle("active", s.id === `tab-${name}`));
   location.hash = name;
-  // charts measure their container, so draw them once visible
+  // Charts measure their container, so they are drawn once visible.
   if (name === "blue") renderBlueCharts();
   if (name === "distill") renderDistillCharts();
   if (name === "policy") renderPolicy();
@@ -57,19 +57,19 @@ function table(cols, rows) {
 // ---------------------------------------------------------------------------
 
 function defaultPlotted(entries = state.experts) {
-  // newest run of each algorithm on each map
+  // Newest run of each algorithm on each map.
   const newest = {};
   for (const e of entries) if (e.metrics) newest[`${e.map}|${e.alg}`] = e.id;
   return new Set(Object.values(newest));
 }
 
-// Algorithm rows (blue, distillation and red tables): IQL, VDN, QMIX first, then any others alphabetically
+// Algorithm row order (blue, distillation and red tables): IQL, VDN, QMIX, then others alphabetically.
 const ALG_ORDER = ["iql", "vdn", "qmix"];
 const algRank = a => ALG_ORDER.includes(a) ? ALG_ORDER.indexOf(a) : ALG_ORDER.length;
 
-/** Collapsible rows, one per algorithm (IQL, VDN, QMIX, then others; algorithms without rows are
- *  left out), as on the Distillation tab. summary(alg, list) gives the row's summary cells,
- *  body(alg, list, key) its contents. Rows start closed; openSet remembers the ones opened. */
+/** Collapsible rows, one per algorithm with entries (IQL, VDN, QMIX, then others).
+ *  summary(alg, list) returns the summary cells and body(alg, list, key) the contents. Rows are
+ *  initially closed; openSet records the rows that have been opened. */
 function algRows(rows, map, openSet, summary, body) {
   const algs = [...new Set(rows.map(e => e.alg))].sort((a, b) => algRank(a) - algRank(b) || a.localeCompare(b));
   return algs.map(alg => {
@@ -107,7 +107,7 @@ async function renderBlue() {
     { label: "Training win rate is", get: e => e.win_rate_kind },
     { label: "Demos", get: e => e.demos ? `<span class="ok">saved</span>` : `<span class="tag">none</span>` },
   ];
-  // One row per algorithm, newest run first inside it
+  // One row per algorithm, newest run first.
   $("#experts-table").innerHTML = rows.length ? algRows(rows, state.blueMap, state.blueOpen,
     (alg, list) => {
       const plotted = list.filter(e => state.plotted.has(e.id)).length;
@@ -125,7 +125,7 @@ async function renderBlue() {
     renderBlue(); renderBlueCharts();
   }));
 
-  // Demonstrations of the plotted runs
+  // Demonstrations of the plotted runs.
   const withDemos = rows.filter(e => e.demos && state.plotted.has(e.id));
   const demos = await Promise.all(withDemos.map(e => api(`/api/demos?path=${encodeURIComponent(e.demos)}`)
     .then(d => ({ ...d, e, file: e.demos })).catch(() => null)));
@@ -161,7 +161,7 @@ function renderDemos(demos, anyDemos) {
 const stat = (v, l) => `<div class="stat"><div class="v">${v}</div><div class="l">${l}</div></div>`;
 
 const metricsCache = {};
-/** Trailing moving average over ~2.5% of the points (episode returns are noisy per update). */
+/** Trailing moving average over about 2.5% of the points (per-update returns are noisy). */
 function smooth(ys) {
   if (!ys) return ys;
   const w = Math.max(1, Math.round(ys.length / 40));
@@ -187,8 +187,8 @@ async function renderBlueCharts() {
 // Stage 4: red team trained against a blue FSM (TRAIN_TEAM=red_team)
 // ---------------------------------------------------------------------------
 
-/** "blue-qmix-fsm-h5o4" -> "blue QMIX FSM (h5o4)", "blue-qmix" -> "blue QMIX network",
- *  "red-vdn" -> "VDN trained as red", "heuristic" -> "heuristic"; older names are read too */
+/** Format an opponent name: "blue-qmix-fsm-h5o4" -> "blue QMIX FSM (h5o4)", "blue-qmix" ->
+ *  "blue QMIX network", "red-vdn" -> "VDN trained as red". Older names are also accepted. */
 function opponentLabel(o) {
   if (!o || o === "heuristic") return "heuristic";
   if (o === "fsm") return "the blue FSM";
@@ -200,9 +200,9 @@ function opponentLabel(o) {
 }
 const redRuns = map => state.red.filter(e => e.map === map);
 const redColor = e => `var(--s${redRuns(e.map).indexOf(e) % 8 + 1})`;
-// The student entry (from /api/students) of the FSM a red run played against
+// Student entry (from /api/students) of the FSM a red run played against.
 const fsmStudent = e => e.opponent_fsm?.id ? state.students.find(s => s.id === e.opponent_fsm.id) : null;
-/** "FSM 20 Nov 2026, 20:18:53 · qbn-1-2 · from VDN on 3m" */
+/** Format an FSM reference, e.g. "FSM qbn-h5o4 · 20 Nov 2026, 20:18:53 · from VDN on 3m". */
 const fsmLabel = f => !f ? "—" : !f.id ? f.path
   : `FSM ${f.kind ? f.kind + " · " : ""}${f.student_id ? prettyTime(f.student_id) : "older, unversioned"} · from ${ALG_LABEL(f.alg)} on ${f.map}`;
 
@@ -234,7 +234,7 @@ function renderRed() {
         `<span style="white-space:normal"><b>${pct(o.win_rate)}</b> vs ${opponentLabel(o.opponent)}</span>`).join("<br>") || "—" },
     { label: "Env steps", num: true, get: e => e.env_steps ? fmt.compact(e.env_steps) : "—" },
   ];
-  // One row per red algorithm, with a sub-tab per FSM opponent (its vs-<opponent> folder)
+  // One row per red algorithm, with a sub-tab per FSM opponent (its vs-<opponent> folder).
   $("#red-table").innerHTML = algRows(rows, state.redMap, state.redOpen,
     (alg, list) => {
       const opps = new Set(list.map(e => e.opponent)).size;
@@ -265,7 +265,7 @@ function renderRed() {
     renderRed(); renderRedCharts();
   }));
 
-  // One block per distinct FSM opponent on this map
+  // One block per distinct FSM opponent on this map.
   const fsms = {};
   for (const e of rows) if (e.opponent_fsm) (fsms[e.opponent_fsm.id ?? e.opponent_fsm.path] ??= { f: e.opponent_fsm, runs: [] }).runs.push(e);
   $("#red-opponents").innerHTML = Object.values(fsms).map(({ f, runs }) => {
@@ -294,7 +294,7 @@ async function renderRedCharts() {
   const name = e => shown.length > 1 ? `${ALG_LABEL(e.alg)} · ${prettyTime(e.run_id)}` : ALG_LABEL(e.alg);
   const series = (key, smoothed) => shown.map((e, i) => ({ name: name(e), color: redColor(e), x: curves[i].env_step,
     y: smoothed ? smooth(curves[i][key]) : curves[i][key] }));
-  // How often the heuristic red team beats each plotted FSM, for comparison
+  // How often the heuristic red team beats each plotted FSM, for comparison.
   const refs = [], seen = new Set();
   for (const e of shown) {
     const s = fsmStudent(e);
@@ -316,8 +316,8 @@ const q = g => `dir=${encodeURIComponent(g.dir)}&stem=${encodeURIComponent(g.ste
 const getTree = g => treeCache[g.id] ??= api(`/api/tree?${q(g)}`);
 const getFsm = g => fsmCache[g.id] ??= api(`/api/fsm?${q(g)}`);
 const studentWhere = g => g.run_id ?? '<span class="tag">legacy folder</span>';
-// The student's own folder, <time>[_label] (students/<kind>/<student>); students saved before
-// per-student folders have none
+// The student's folder name, <time>[_label] (students/<kind>/<student>); students saved before
+// per-student folders have none.
 const studentTime = g => g.student_id ?? null;
 /** "2026-11-20_093653_lowlr" (or the older "20261120-093653_lowlr") -> "20 Nov 2026, 09:36:53 · lowlr"
  *  (anything else is returned unchanged) */
@@ -331,13 +331,13 @@ function prettyTime(t) {
 const studentPretty = g => prettyTime(studentTime(g));
 const studentName = g => studentTime(g) ? `${g.kind ? g.kind + " · " : ""}${studentPretty(g)}` : "older, unversioned";
 
-// The expert a student was distilled from: its run (or the legacy folder) plus algorithm and map
+// The teacher a student was distilled from: its run (or the legacy folder), algorithm and map.
 const expertKey = g => `${g.run_id ?? "legacy"}|${g.alg}|${g.map}`;
 const expertLabel = g => `${ALG_LABEL(g.alg)} on ${g.map} · ${g.run_id ?? "legacy folder"}`;
 function expertOptions() {
   const opts = {};
   for (const g of state.students) (opts[expertKey(g)] ??= { label: expertLabel(g), students: [] }).students.push(g);
-  // newest run first
+  // Newest run first.
   return Object.fromEntries(Object.entries(opts).sort((a, b) => b[0].localeCompare(a[0])));
 }
 const studentSummary = g => {
@@ -349,7 +349,7 @@ const studentSummary = g => {
   return bits.join(" · ");
 };
 
-// Maps with students, in the blue tab's order (then any others)
+// Maps with students, in the blue tab's order, followed by any others.
 function distillMaps() {
   const withStudents = new Set(state.students.map(g => g.map));
   const blueOrder = [...new Set(state.experts.map(e => e.map))];
@@ -364,7 +364,7 @@ async function renderDistill() {
       <code>&lt;run&gt;/students/&lt;kind&gt;/&lt;time&gt;[_&lt;label&gt;]/</code>.</div>`;
     return;
   }
-  // Map buttons, as on the blue tab
+  // Map buttons, as on the blue tab.
   const maps = distillMaps();
   if (!maps.includes(state.distillMap)) state.distillMap = maps.includes(state.blueMap) ? state.blueMap : maps[0];
   const seg = $("#distill-maps");
@@ -387,8 +387,8 @@ async function renderDistill() {
     const h = g.settings?.BC_HIDDEN_SIZES; if (h) sizes[g.id] = `MLP ${h.join("×")}`;
   });
 
-  // One collapsible row per algorithm (closed until opened), with a sub-tab per teacher run that
-  // shows that teacher's students
+  // One collapsible row per algorithm (initially closed), with a sub-tab per teacher run showing
+  // that teacher's students.
   const studentCols = [
     { label: "Method", get: g => `<span class="pill m-${g.method}">${g.method}</span>` },
     { label: "Student", get: g => studentTime(g)
@@ -401,11 +401,19 @@ async function renderDistill() {
     { label: "Win rate alone", num: true, get: g => g.final?.win_rate == null ? `<span class="tag">not played</span>` :
         `${pct(g.final.win_rate)} <span class="n">/${g.final.eval_episodes ?? g.settings?.FSM_EVAL_EPISODES ?? "?"} ep</span>` },
     { label: "Size", get: g => sizes[g.id] },
+    // QBN_QUANTISER; students saved before the setting existed use tanh.
+    { label: "Quantiser", get: g => g.method === "qbn" ? (g.settings?.QBN_QUANTISER ?? "tanh") : "" },
+    // QBN_OBS_INPUT; students saved before the setting existed use raw.
+    { label: "Obs. input", get: g => g.method === "qbn" ? (g.settings?.QBN_OBS_INPUT ?? "raw") : "" },
+    // QBN loss settings: QBN_Q_TEMPERATURE (0 = the teacher's action only) and QBN_ACTION_WEIGHT.
+    { label: "Q temp.", num: true, get: g => g.method === "qbn" ? (g.settings?.QBN_Q_TEMPERATURE ?? "—") : "" },
+    { label: "Action weight", num: true, get: g => g.method === "qbn" ? (g.settings?.QBN_ACTION_WEIGHT ?? "—") : "" },
+    { label: "DAgger rounds", num: true, get: g => g.method === "qbn" ? (g.settings?.QBN_DAGGER_ROUNDS ?? "—") : "" },
     { label: "", get: g => (g.has_fsm || g.has_tree)
         ? `<button class="btn" data-open="${g.id}" data-kind="${g.has_fsm ? "fsm" : "tree"}">View ${g.has_fsm ? "FSM" : "tree"}</button>`
         : (g.final && Object.keys(g.final).length ? "" : `<span class="tag" title="Saved before metrics were recorded">no metrics file</span>`) },
   ];
-  // Algorithms with students on this map (empty ones are hidden)
+  // Algorithms with students on this map (others are hidden).
   const algs = [...new Set(s.map(g => g.alg))].sort((a, b) => algRank(a) - algRank(b) || a.localeCompare(b));
   const algRow = alg => {
     const key = `${state.distillMap}|${alg}`, list = s.filter(g => g.alg === alg);
@@ -413,7 +421,7 @@ async function renderDistill() {
     const methods = ["bc", "dagger", "tree", "qbn"].filter(m => list.some(g => g.method === m))
       .map(m => `<span class="pill m-${m}">${m} ×${list.filter(g => g.method === m).length}</span>`).join(" ");
     const wins = list.map(g => g.final?.win_rate).filter(w => w != null);
-    // Teacher sub-tabs, newest first; the selected one's students below, newest first
+    // Teacher sub-tabs, newest first; the selected teacher's students below, newest first.
     const teacherOf = g => g.run_id ?? "legacy";
     const runs = [...new Set(list.map(teacherOf))].sort((a, b) => b.localeCompare(a));
     if (!runs.includes(state.distillTeacher[key])) state.distillTeacher[key] = runs[0];
@@ -451,12 +459,11 @@ async function renderDistill() {
     b.addEventListener("click", () => openPolicy(b.dataset.open, b.dataset.kind, null)));
 }
 
-// ---- Training history: every saved epoch / round of one student on a single timeline ----
+// ---- Training history: every saved epoch and round of one student on a single timeline ----
 
-// Phases in the order they run. rows(g) -> saved rows; x(r) -> position inside the phase;
-// metrics: field -> [series name, axis ("pct" left, "loss" right), shown by default]. Fields that
-// map to the same series name in consecutive phases (MMN fine-tune, then its DAgger rounds) join
-// into one line.
+// Phases in execution order. rows(g) -> saved rows; x(r) -> position within the phase;
+// metrics: field -> [series name, axis ("pct" left, "loss" right), shown by default]. Fields mapped
+// to the same series name in consecutive phases (MMN fine-tuning, then QBN DAgger) form one line.
 const hist = phase => g => (g.history || []).filter(r => r.phase === phase);
 const HIST_PHASES = [
   { key: "bc", label: "BC epochs", rows: g => g.bc || [], x: r => r.epoch, metrics: {
@@ -496,8 +503,8 @@ function buildHistory(g) {
   let offset = 0;
   for (const p of HIST_PHASES) {
     if (p.qbnDagger) {
-      // Each round owns a band of QBN_DAGGER_EPOCHS_PER_ROUND epochs: per-epoch fine-tune rows inside it,
-      // per-round metrics at its end (round 0 = before DAgger, at the start)
+      // Each round spans QBN_DAGGER_EPOCHS_PER_ROUND epochs: per-epoch fine-tuning rows within it and
+      // per-round metrics at its end (round 0, before DAgger, at the start).
       const rounds = g.qbn_dagger || [], epochs = hist("qbn_dagger_finetune")(g);
       if (!rounds.length && !epochs.length) continue;
       const per = Math.max(1, g.settings?.QBN_DAGGER_EPOCHS_PER_ROUND || 1);
@@ -527,7 +534,7 @@ function histShown() {
 }
 function setHistShown(name, on) {
   const s = histShown(); s[name] = on;
-  try { localStorage.setItem(HIST_PREF, JSON.stringify(s)); } catch { /* no storage: toggles last this visit */ }
+  try { localStorage.setItem(HIST_PREF, JSON.stringify(s)); } catch { /* storage unavailable: settings last for this visit */ }
 }
 
 function renderHistory() {
@@ -540,7 +547,7 @@ function renderHistory() {
     historyChart($("#chart-history"), [], [], { empty: "No saved training history yet: run <code>fsm_distillation.py</code>." });
     return;
   }
-  // Newest student first
+  // Newest student first.
   const sorted = [...candidates].sort((a, b) => (b.student_id || "").localeCompare(a.student_id || "") || (b.run_id || "").localeCompare(a.run_id || ""));
   if (!sorted.some(g => g.id === state.histStudent)) state.histStudent = sorted[0].id;
   sel.innerHTML = sorted.map(g => `<option value="${g.id}" ${g.id === state.histStudent ? "selected" : ""}>${g.method} · ${ALG_LABEL(g.alg)} on ${g.map} · ${g.run_id ?? "legacy"}${g.student_id ? " · " + studentName(g) : ""}</option>`).join("");
@@ -574,7 +581,7 @@ function renderHistory() {
     logLoss: $("#hist-log").checked, empty: "All metrics are hidden: click one above to show it." });
 }
 
-// Metrics recorded per QBN DAgger round (fsm_distillation.run_qbn_dagger)
+// Metrics recorded per QBN DAgger round (fsm_distillation.run_qbn_dagger).
 const QD_METRICS = {
   alone_win_rate: { label: "Alone win rate", pct: true,
     note: "The network playing fully alone after each round, on the <em>same</em> QBN_DAGGER_EVAL_EPISODES games every round, so rounds are directly comparable. Round 0 is before DAgger. The headline curve: it should rise." },
@@ -598,12 +605,12 @@ const QD_METRICS = {
     note: "Labelled (unit, step) rows in the training set: the expert demos plus every DAgger game so far." },
 };
 
-// The students of the map chosen at the top of the tab (the table and every chart below it)
+// Students of the map selected at the top of the tab (used by the table and all charts below).
 const distillShown = () => state.students.filter(g => g.map === state.distillMap);
 
 function renderDistillCharts() {
   if (!$("#tab-distill").classList.contains("active")) return;
-  // Name the algorithm and teacher only when this map has more than one teacher
+  // Name the algorithm and teacher only when this map has more than one teacher.
   const one = new Set(distillShown().map(expertKey)).size <= 1;
   const label = g => `${g.method}${one ? "" : " · " + ALG_LABEL(g.alg) + (g.run_id ? " · " + g.run_id : "")}${studentTime(g) ? " · " + studentPretty(g) : ""}`;
   lineChart($("#chart-bc"), distillShown().filter(g => g.bc?.length).map(g => ({
@@ -617,7 +624,7 @@ function renderDistillCharts() {
 
   renderHistory();
 
-  // QBN DAgger: one line per qbn student run with QBN_DAGGER_ROUNDS > 0, metric picked in the card
+  // QBN DAgger: one line per qbn student with QBN_DAGGER_ROUNDS > 0; metric selected in the card.
   const withQd = distillShown().filter(g => g.qbn_dagger?.length);
   const sel = $("#qd-metric");
   if (!sel.options.length) {
@@ -634,7 +641,7 @@ function renderDistillCharts() {
     yFmt: metric.pct ? fmt.pct : fmt.compact, xFmt: v => String(Math.round(v)), integerX: true,
     empty: "No QBN DAgger rounds yet: set <code>QBN_DAGGER_ROUNDS</code> above 0 in <code>.fsm_env</code> and run <code>METHOD=qbn</code>." });
 
-  // Discovery curves: one line per qbn student that recorded one
+  // Discovery curves: one line per qbn student that recorded one.
   const withDisc = distillShown().filter(g => g.discovery?.length);
   $("#discovery-card").hidden = false;
   for (const key of ["states", "symbols", "transitions"]) {
@@ -660,7 +667,7 @@ function openPolicy(id, kind, highlight) {
 }
 
 async function renderPolicy() {
-  // Experts with at least one FSM or tree student
+  // Teachers with at least one FSM or tree student.
   const experts = Object.fromEntries(Object.entries(expertOptions()).filter(([, o]) => o.students.some(viewable)));
   const keys = Object.keys(experts);
   const body = $("#policy-body");
@@ -675,7 +682,7 @@ async function renderPolicy() {
   if (!experts[state.policy.expert]) state.policy.expert = keys[0];
   const students = experts[state.policy.expert].students;
   const shown = students.filter(viewable);
-  // default: the newest FSM / tree student of this expert
+  // Default: the newest FSM or tree student of this teacher.
   if (!shown.some(g => g.id === state.policy.student)) {
     state.policy.student = shown.reduce((a, b) => (studentTime(b) ?? "") >= (studentTime(a) ?? "") ? b : a).id;
   }
@@ -685,7 +692,7 @@ async function renderPolicy() {
   esel.innerHTML = keys.map(k => `<option value="${k}" ${k === state.policy.expert ? "selected" : ""}>${experts[k].label}</option>`).join("");
   esel.onchange = () => { state.policy.expert = esel.value; state.policy.student = null; state.policy.highlight = null; renderPolicy(); };
 
-  // Every student of this expert, grouped by kind; networks are listed but have no rule view
+  // All students of this teacher, grouped by kind; networks are listed but have no rule view.
   const opt = s => `<option value="${s.id}" ${s.id === g.id ? "selected" : ""} ${viewable(s) ? "" : "disabled"}>${s.method} · ${studentName(s)}${studentSummary(s) ? " · " + studentSummary(s) : ""}</option>`;
   const group = (label, list) => list.length ? `<optgroup label="${label}">${list.slice().reverse().map(opt).join("")}</optgroup>` : "";
   const ssel = $("#policy-student");
@@ -703,11 +710,11 @@ async function renderPolicy() {
   }
 }
 
-/** Where the student lives and the settings that shaped it. */
+/** Location of the student and the settings that produced it. */
 function studentHeader(g) {
   const s = g.settings || {};
   const keys = g.method === "qbn"
-    ? ["QBN_HIDDEN_LATENT", "QBN_OBS_LATENT", "QBN_MMN", "QBN_ACTION_WEIGHT", "QBN_FINETUNE_EPOCHS", "QBN_MINIMISE"]
+    ? ["QBN_HIDDEN_LATENT", "QBN_OBS_LATENT", "QBN_QUANTISER", "QBN_OBS_INPUT", "QBN_MMN", "QBN_Q_TEMPERATURE", "QBN_ACTION_WEIGHT", "QBN_DAGGER_ROUNDS", "QBN_FINETUNE_EPOCHS", "QBN_MINIMISE"]
     : ["TREE_MAX_DEPTH", "TREE_MIN_SAMPLES_LEAF", "DAGGER_ROUNDS", "DAGGER_EPISODES_PER_ROUND"];
   const set = keys.filter(k => k in s).map(k => `<code>${k}=${s[k]}</code>`).join(" ");
   return `<p class="note" style="margin:0 0 12px"><span class="pill m-${g.method}">${g.method}</span>
@@ -724,7 +731,7 @@ function renderFsm(body, g, fsm) {
   const byId = Object.fromEntries(fsm.states.map(s => [s.id, s]));
   const total = states.reduce((a, s) => a + s.visits, 0) || 1;
 
-  // Collapse (from, obs) -> to transitions into (from, to) edges; self-loops become "stays"
+  // Collapse (from, symbol) -> to transitions into (from, to) edges; self-loops are shown as "stays".
   const edges = {}, selfLoops = {}, outTotal = {};
   for (const t of fsm.transitions) {
     outTotal[t.from] = (outTotal[t.from] || 0) + t.count;
@@ -738,6 +745,10 @@ function renderFsm(body, g, fsm) {
     return e ? e[0] : "start";
   };
 
+  const mse = v => v == null ? "—" : v.toPrecision(3);
+  // Students saved before QBN_OBS_INPUT existed use raw.
+  const obsInput = g.settings?.QBN_OBS_INPUT ?? "raw";
+
   body.innerHTML = `
     <div class="card">
       <div class="stats">
@@ -749,12 +760,24 @@ function renderFsm(body, g, fsm) {
         ${stat(pct(m.closed_loop_accuracy), "closed-loop accuracy")}
         ${stat(pct(m.fallback_rate), "fallback rate")}
         ${stat(m.win_rate == null ? "—" : pct(m.win_rate), "win rate alone")}
+        ${stat(mse(m.hidden_val_mse), "hidden QBN reconstruction error (val MSE)")}
+        ${stat(mse(m.obs_val_mse), "observation QBN reconstruction error (val MSE)")}
       </div>
       <p class="note">Each circle is an FSM <b>state</b>: a cluster of the expert's GRU memory. A unit in that state takes the state's most common
         <b>legal</b> action (circle color = move / attack / stop; size = how often it was visited). Arrows are transitions, triggered by the
         quantised observation (<b>symbol</b>) the unit sees next; staying put isn't drawn. Click a state for details.
         <b>Closed-loop accuracy</b> is the FSM tracking its own state from observations alone; <b>fallback</b> is how often it met a
         (state, symbol) pair it never saw in training.</p>
+    </div>
+    <div class="card"><h3>QBN reconstruction error</h3>
+      <div class="grid2">
+        <div><h4 class="chart-title">Hidden QBN: GRU state h<sub>t</sub></h4><div id="chart-fsm-hidden-mse" class="chart"></div></div>
+        <div><h4 class="chart-title">Observation QBN: ${obsInput === "features" ? "features f<sub>t</sub>" : "raw observation o<sub>t</sub>"}</h4><div id="chart-fsm-obs-mse" class="chart"></div></div>
+      </div>
+      <p class="note">Mean squared error between each QBN's input and its reconstruction from the ternary code, per epoch of QBN training.
+        <b>Validation</b> uses held-out expert episodes; its last value is the number shown above. Both are measured <b>before</b> MMN
+        fine-tuning and DAgger, which change the QBNs without a reconstruction loss. The two QBNs reconstruct different quantities, so
+        their errors are not comparable with each other, nor is the observation error between <code>raw</code> and <code>features</code> students.</p>
     </div>
     <div class="policy-layout">
       <div class="card">
@@ -769,6 +792,14 @@ function renderFsm(body, g, fsm) {
       </div>
       <div class="card side" id="fsm-side"></div>
     </div>`;
+
+  // Reconstruction error per epoch, from the history in the student's metrics file.
+  for (const [id, phase] of [["hidden", "hidden_qbn"], ["obs", "obs_qbn"]]) {
+    const rows = hist(phase)(g);
+    const line = (name, key, color) => ({ name, color, x: rows.map(r => r.epoch), y: rows.map(r => r[key]) });
+    lineChart($(`#chart-fsm-${id}-mse`), [line("validation", "val_mse", "var(--s1)"), line("train", "train_mse", "var(--s2)")],
+      { xLabel: "epoch", yLabel: "MSE", yMin: 0, yFmt: mse, integerX: true, empty: "No per-epoch history was saved for this student." });
+  }
 
   let selected = state.policy.highlight ?? fsm.start_state;
 
@@ -836,15 +867,15 @@ function drawGraph(svg, nodes, edges, o) {
   svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
   svg.innerHTML = "";
 
-  // Force-directed layout (deterministic start on a circle), cached per node/edge set
+  // Force-directed layout (deterministic initial placement), cached per node and edge set.
   const key = nodes.map(n => n.id).join(",") + "|" + edges.length + "|" + W;
   let pos = layoutCache[key];
   if (!pos) {
     // Fruchterman-Reingold: repulsion k²/d between all pairs, attraction d²/k along edges,
-    // moves capped by a cooling temperature, kept inside the frame
+    // displacement limited by a cooling temperature and kept within the frame.
     pos = {};
     nodes.forEach((n, i) => {
-      const a = i * 2.39996, r = Math.sqrt((i + 0.5) / nodes.length);  // sunflower start, deterministic
+      const a = i * 2.39996, r = Math.sqrt((i + 0.5) / nodes.length);  // deterministic sunflower initialisation
       pos[n.id] = { x: W / 2 + Math.cos(a) * r * W * 0.45, y: H / 2 + Math.sin(a) * r * H * 0.45 };
     });
     const k = Math.sqrt(W * H / Math.max(nodes.length, 1)) * 0.45;
@@ -865,13 +896,13 @@ function drawGraph(svg, nodes, edges, o) {
       }
       for (const n of nodes) {
         const p = pos[n.id], v = disp[n.id];
-        v.x += (W / 2 - p.x) * 0.3; v.y += (H / 2 - p.y) * 0.3;  // gravity keeps islands near the middle
+        v.x += (W / 2 - p.x) * 0.3; v.y += (H / 2 - p.y) * 0.3;  // gravity keeps disconnected components near the centre
         const len = Math.max(Math.hypot(v.x, v.y), 1e-9), step = Math.min(len, t);
         p.x = p.x + v.x / len * step;
         p.y = p.y + v.y / len * step;
       }
     }
-    // fit to the box
+    // Fit the layout to the box.
     const xs = nodes.map(n => pos[n.id].x), ys = nodes.map(n => pos[n.id].y);
     const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
     const pad = 40;
@@ -897,7 +928,7 @@ function drawGraph(svg, nodes, edges, o) {
     const a = pos[e.from], b = pos[e.to];
     const dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy) || 1;
     const ra = radius(byId[e.from]), rb = radius(byId[e.to]) + 3;
-    // curve so A->B and B->A don't overlap
+    // Curve edges so that A->B and B->A do not overlap.
     const nx = -dy / d, ny = dx / d, bend = Math.min(30, d * 0.15);
     const sx = a.x + dx / d * ra, sy = a.y + dy / d * ra, tx = b.x - dx / d * rb, ty = b.y - dy / d * rb;
     const cx = (sx + tx) / 2 + nx * bend, cy = (sy + ty) / 2 + ny * bend;
@@ -916,7 +947,7 @@ function drawGraph(svg, nodes, edges, o) {
     const g = svgEl("g", { class: cls, transform: `translate(${p.x},${p.y})` }, gN);
     svgEl("circle", { r: radius(n), style: `fill:${o.color(n)}` }, g);
     svgEl("text", { y: 4, style: "fill:#fff;font-weight:600" }, g).textContent = n.id;
-    // name the action only on the bigger states (or few states), else hover shows it
+    // Label the action only on larger states (or when there are few states); otherwise it appears on hover.
     if (nodes.length <= 20 || radius(n) >= 15 || n.id === o.selected || n.id === o.active) {
       svgEl("text", { y: radius(n) + 12 }, g).textContent = o.label(n);
     }
@@ -1030,8 +1061,8 @@ const player = { data: null, f: 0, playing: false, speed: 4, sel: null, last: 0,
 
 const pick = { run: null, student: null };  // remembered between renders
 
-/** Replays are grouped by blue team run (map, algorithm, run id), then by who played: the expert
- * alone ("eval" folder) or one student (its folder + method), then listed as episodes. */
+/** Replays are grouped by run (map, algorithm, run ID), then by player (the teacher in an eval
+ * folder, or a student by folder and method), then listed by episode. */
 function renderReplayList() {
   const runSel = $("#replay-run"), stuSel = $("#replay-student"), epSel = $("#replay-select");
   if (!state.replays.length) {
@@ -1041,8 +1072,8 @@ function renderReplayList() {
       (the student's final solo episodes).</div>`;
     return;
   }
-  // alg_dir is the run's place (blue/qmix, red/vdn/vs-blue-qmix-fsm-h5o4), separating red runs
-  // from teachers of the same algorithm
+  // alg_dir is the run's location (blue/qmix, red/vdn/vs-blue-qmix-fsm-h5o4), which separates red
+  // runs from teachers of the same algorithm.
   const runKey = r => `${r.map}|${r.alg_dir ?? r.alg}|${r.run}`;
   const isRed = r => r.team === "red_team";
   const runs = {};
@@ -1051,20 +1082,20 @@ function renderReplayList() {
   if (!runs[pick.run]) pick.run = Object.keys(runs)[0];
   runSel.innerHTML = Object.entries(runs).map(([k, o]) => `<option value="${k}" ${k === pick.run ? "selected" : ""}>${o.label}</option>`).join("");
 
-  // Who played within this run
+  // Players within this run.
   const players = {};
   const stuKey = r => r.folder === "eval" ? "expert" : `${r.folder}|${r.policy}`;
   for (const r of runs[pick.run].replays) {
     const [, kind, stu] = r.folder.split("/");  // students/<kind>/<student>, if in one
     const label = r.folder === "eval" ? (isRed(r) ? `None (red ${ALG_LABEL(r.alg)} vs the blue FSM)` : "None (expert plays)")
-      // <run>/eval_vs_<opponent>: against an opponent other than the run's own
+      // <run>/eval_vs_<opponent>: against an opponent other than the run's own.
       : r.folder.startsWith("eval_vs_") ? (isRed(r)
         ? `None (red ${ALG_LABEL(r.alg)} vs ${opponentLabel(r.folder.slice("eval_vs_".length))})`
         : `None (expert vs ${opponentLabel(r.folder.slice("eval_vs_".length))} as red)`)
       : `${r.policy} · ${stu ? `${kind} · ${prettyTime(stu)}` : "older, unversioned"}`;
     (players[stuKey(r)] ??= { label, replays: [] }).replays.push(r);
   }
-  // expert first, then students newest first
+  // Teacher first, then students, newest first.
   const keys = Object.keys(players).sort((a, b) => (a === "expert" ? -1 : b === "expert" ? 1 : b.localeCompare(a)));
   if (!players[pick.student]) pick.student = keys[0];
   stuSel.innerHTML = keys.map(k => `<option value="${k}" ${k === pick.student ? "selected" : ""}>${players[k].label}</option>`).join("");
@@ -1089,7 +1120,7 @@ function alertMissing(model) {
 
 async function loadReplay(path) {
   const d = await api(`/api/replay?path=${encodeURIComponent(path)}`);
-  // Zoom to the part of the map the units use during the episode (square, with a margin)
+  // Zoom to the area the units occupy during the episode (square, with a margin).
   const xs = d.frames.flatMap(f => f.pos.map(p => p[0])), ys = d.frames.flatMap(f => f.pos.map(p => p[1]));
   const margin = 3, size = Math.min(Math.max(d.env.width, d.env.height),
     Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys)) + 2 * margin);
@@ -1099,9 +1130,9 @@ async function loadReplay(path) {
   const kind = d.meta.student_kind;
   const disagree = d.frames.map((fr, i) => fr.act && fr.expert && fr.act.some((a, j) => a !== fr.expert[j] && fr.alive[j]) ? i : -1).filter(i => i >= 0);
   const isStudent = d.meta.policy !== "expert";
-  // A red team trained against the blue FSM: "won" and "return" are red's, and actions aren't recorded
+  // A red team trained against the blue FSM: "won" and "return" are red's, and actions are not recorded.
   const red = d.meta.team === "red_team";
-  // Who blue was: the FSM red trained against (blue-qmix-fsm-h5o4) or a trained network (blue-qmix)
+  // Blue's identity: the FSM red trained against (blue-qmix-fsm-h5o4) or a trained network (blue-qmix).
   const blueName = !red ? "learned" : opponentLabel(d.meta.enemy || "fsm");
   const winner = red ? (d.meta.won ? "Red won" : "Red lost") : (d.meta.won ? "Blue won" : "Blue lost");
   $("#replay-body").innerHTML = `
@@ -1215,7 +1246,7 @@ function paintMap(ctx, Wc, Hc, f, sel, col) {
   const sx = Wc / size;
   const X = x => (x - x0) * sx, Y = y => Hc - (y - y0) * sx;
 
-  // grid every 2 map units, and the map edge (walking into it kills a unit)
+  // Grid every 2 map units, and the map edge (units moving into it die when walls_cause_death is set).
   ctx.strokeStyle = col("--grid"); ctx.lineWidth = 1;
   for (let g = Math.ceil(x0 / 2) * 2; g < x0 + size; g += 2) { ctx.beginPath(); ctx.moveTo(X(g), 0); ctx.lineTo(X(g), Hc); ctx.stroke(); }
   for (let g = Math.ceil(y0 / 2) * 2; g < y0 + size; g += 2) { ctx.beginPath(); ctx.moveTo(0, Y(g)); ctx.lineTo(Wc, Y(g)); ctx.stroke(); }
@@ -1231,7 +1262,7 @@ function paintMap(ctx, Wc, Hc, f, sel, col) {
   const hp = A.hp.map((h, k) => h + (B.hp[k] - h) * a);
   const teamCol = k => k < nA ? col("--blue-team") : col("--red-team");
 
-  // ranges of the selected unit
+  // Ranges of the selected unit.
   if (p.sel != null && A.alive[p.sel]) {
     const [ux, uy] = pos[p.sel];
     ctx.strokeStyle = teamCol(p.sel); ctx.globalAlpha = 0.6;
@@ -1240,7 +1271,7 @@ function paintMap(ctx, Wc, Hc, f, sel, col) {
     ctx.setLineDash([]); ctx.globalAlpha = 1;
   }
 
-  // attacks made during this step (recorded on the next frame)
+  // Attacks made during this step (recorded on the next frame).
   B.target.forEach((t, k) => {
     if (t < 0 || !A.alive[k] || i === d.frames.length - 1) return;
     ctx.strokeStyle = teamCol(k); ctx.lineWidth = 2; ctx.globalAlpha = 0.35 + 0.5 * (1 - a);
@@ -1262,7 +1293,7 @@ function paintMap(ctx, Wc, Hc, f, sel, col) {
     ctx.lineWidth = 2; ctx.strokeStyle = k === p.sel ? col("--text") : col("--surface"); ctx.stroke();
     ctx.fillStyle = "#fff"; ctx.font = `600 ${Math.max(10, Math.min(14, r))}px system-ui`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
     ctx.fillText(k < nA ? k : k - nA, X(x), Y(y) + 0.5);
-    // health bar
+    // Health bar.
     const w = Math.max(20, r * 2), bx = X(x) - w / 2, by = Y(y) - r - 7;
     ctx.fillStyle = col("--surface-2"); ctx.fillRect(bx, by, w, 3.5);
     ctx.fillStyle = hp[k] > 0.5 ? col("--good") : hp[k] > 0.25 ? col("--warning") : col("--critical");
@@ -1272,7 +1303,7 @@ function paintMap(ctx, Wc, Hc, f, sel, col) {
 
 // ---- Video export ----
 
-/** The best format this browser can record: MP4 (Chrome 126+, Safari) or else WebM (Firefox). */
+/** Best recordable format in this browser: MP4 (Chrome 126+, Safari), otherwise WebM (Firefox). */
 function videoFormat() {
   if (typeof MediaRecorder === "undefined") return null;
   const types = [["video/mp4;codecs=avc1.42E01E", "mp4"], ["video/mp4", "mp4"],
@@ -1282,8 +1313,8 @@ function videoFormat() {
 }
 
 /**
- * Re-play the episode onto an offscreen canvas (title bar + map) and record it in real time at
- * the chosen speed, then download it. Recording is real-time, so the tab must stay visible.
+ * Replay the episode on an offscreen canvas (title bar and map), record it in real time at the
+ * selected speed, and download it. Because recording is real-time, the tab must remain visible.
  */
 async function recordVideo() {
   const d = player.data, fmtv = videoFormat(), btn = $("#r-video");
@@ -1367,7 +1398,7 @@ function renderUnits(i) {
   const attacks = k => nxt.target[k] >= 0 && i < d.frames.length - 1 ? ` · attacks <b>${tname(nxt.target[k])}</b>` : "";
   $("#r-blue").innerHTML = Array.from({ length: nA }, (_, k) => {
     if (!fr.alive[k]) return row(k, "dead");
-    // No recorded actions: the last frame, or a red team's replay (shows attacks instead)
+    // No recorded actions: the final frame, or a red team's replay (attacks are shown instead).
     if (!fr.act) return row(k, i === d.frames.length - 1 ? `${d.env.unit_type[k]} · end of episode` : `${d.env.unit_type[k]}${attacks(k)}`);
     const act = names[fr.act[k]], exp = names[fr.expert?.[k]];
     const differs = fr.expert && fr.act[k] !== fr.expert[k];
@@ -1381,8 +1412,8 @@ function renderUnits(i) {
 
   document.querySelectorAll("#r-blue .unit, #r-red .unit").forEach(el => el.addEventListener("click", ev => {
     if (ev.target.dataset.state != null) {
-      // the model this replay was played by: its own student folder, else (older replays) the same
-      // run's students folder, else the newest match
+      // The model that played this replay: its own student folder; otherwise (older replays) the
+      // same run's students folder; otherwise the newest match.
       const matches = state.students.filter(s => s.stem === d.meta.model);
       const sameRun = matches.filter(s => s.run_id === player.entry?.run);
       const g = (d.meta.student && sameRun.find(s => s.student_id === d.meta.student))
@@ -1409,7 +1440,7 @@ async function init() {
   let runs;
   [runs, state.students, state.replays] = await Promise.all(
     ["/api/experts", "/api/students", "/api/replays"].map(p => api(p).catch(() => [])));
-  // Blue experts (trained against the heuristic) and red runs (trained against a blue FSM)
+  // Blue teachers (trained against the heuristic) and red runs (trained against a blue FSM).
   state.experts = runs.filter(e => e.team !== "red_team");
   state.red = runs.filter(e => e.team === "red_team");
   state.plotted = defaultPlotted();

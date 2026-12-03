@@ -1,39 +1,41 @@
 # SMAX Pipeline Viewer
 
-A local web app for looking at the pipeline's results. It only reads files and never trains or runs SMAX, so it starts instantly and needs no GPU.
+A local web application for inspecting the pipeline's results. It only reads files and does not train or run SMAX, so it starts immediately and requires no GPU.
 
 ```bash
 cd rl_fsm
 .venv/bin/python viz/server.py
-# open http://127.0.0.1:8050   (PORT=8060 ... to change the port)
+# http://127.0.0.1:8050   (set PORT to change the port)
 ```
 
-| Tab | Shows | Reads |
+The Blue team, Distillation and Red team tabs share one layout: map buttons at the top, then one collapsible row per algorithm (IQL, VDN, QMIX, then others; algorithms without entries are hidden).
+
+| Tab | Content | Source files |
 |---|---|---|
-| **1 · Blue team** | Each trained blue expert (red-team runs are in tab 4) (one row per run), win-rate and return curves (tick **Plot** to compare runs), and the demonstrations: size, expert win rate, which actions the expert chose | `output/<map>/blue/<alg>/<run>/train/metrics.csv`, `run.json`, `eval/summary.json`, `eval/demos.npz`; older `blue_team_policy/results/` |
-| **2 · Distillation** | Every student (bc / dagger / tree / qbn), filterable by **Expert**: agreement with the expert, illegal-action rate, win rate playing alone, size; BC agreement per epoch; DAgger win rate per round | `<run>/students/<kind>/<time>[_<label>]/<method>_<alg>_<map>_metrics.json`, `_fsm.json` (kind: `qbn-h5o4`, `tree-d40`, `bc`, `dagger`) |
-| **3 · FSM / Tree** | Pick an **Expert**, then any **Student** distilled from it (grouped as FSM / tree / networks, labelled with time, label, size, agreement and win rate). FSM students show the **QBN state machine** (click a state for its actions and transitions); tree students show the **decision tree** (collapsible rules). The student's folder and key settings are shown above it | `qbn_*_fsm.json`, `tree_*.pkl` |
-| **4 · Red team** | Red teams trained against a blue FSM (`TRAIN_TEAM=red_team`): one row per run with red's win rates, the FSM it played (its size, agreement and win rate against the heuristic, with a button to open it in tab 3), and red's win-rate and return curves. A dashed line marks how often the heuristic red team beats that FSM, for comparison. **Vs other opponents** shows each run's results against other opponents, e.g. the blue network the FSM came from | `output/<map>/red/<alg>/vs-<FSM>/<run>/run.json`, `train/metrics.csv`, `eval/summary.json`, `eval_vs_*/summary.json` |
-| **Replay** | Saved episodes on the map: play / step / scrub, health bars, attacks, unit ranges. For students, each unit's action vs the expert's, and its FSM state or tree leaf (click to open it in tab 3) | `<run>/{eval,eval_vs_*}/*.json`, `<run>/students/<kind>/<student>/*.json` |
+| **1 · Blue team** | Trained teachers, one table per algorithm: win rates, evaluation, steps and demonstrations. Win-rate and return curves of the runs selected with **Plot**, and a summary of their demonstrations (size, teacher win rate, action distribution) | `output/<map>/blue/<alg>/<run>/train/metrics.csv`, `run.json`, `eval/summary.json`, `eval/demos.npz`; older `blue_team_policy/results/` |
+| **2 · Distillation** | Students per algorithm, with a sub-tab per teacher run: agreement with the teacher, illegal-action rate, solo win rate and size. Charts for the selected map: BC agreement per epoch, DAgger win rate per round, training history, QBN DAgger rounds and FSM discovery curves | `<run>/students/<kind>/<time>[_<label>]/<method>_<alg>_<map>_metrics.json`, `_fsm.json` (kind: `qbn-h5o4`, `tree-d40`, `bc`, `dagger`) |
+| **3 · FSM / Tree** | Select a **Teacher** and one of its **Students**. FSM students are shown as a state diagram (select a state for its actions and transitions), with the hidden and observation QBN reconstruction errors (final validation MSE and, where saved, MSE per epoch); tree students as collapsible rules. The student's folder and main settings are shown above | `qbn_*_fsm.json`, `tree_*.pkl` |
+| **4 · Red team** | Red teams trained against a blue FSM (`TRAIN_TEAM=red_team`), per red algorithm with a sub-tab per FSM opponent: win rates, evaluation and **Vs other opponents** (e.g. against the blue network from which the FSM was distilled). Below: each FSM opponent (size, agreement, win rate against the heuristic) and red's win-rate and return curves, with a dashed line for how often the heuristic red team beats the same FSM | `output/<map>/red/<alg>/vs-<FSM>/<run>/run.json`, `train/metrics.csv`, `eval/summary.json`, `eval_vs_*/summary.json` |
+| **Replay** | Saved episodes on the map: playback, stepping, health bars, attacks and unit ranges. For students, each unit's action compared with the teacher's, and its FSM state or tree leaf (linked to tab 3) | `<run>/{eval,eval_vs_*}/*.json`, `<run>/students/<kind>/<student>/*.json` |
 
-## Downloading a replay as a video
+## Exporting a replay as video
 
-In the **Replay** tab, pick the speed (1×–8×) and press **⬇ Download MP4**. The browser re-plays the episode with a title bar (policy, map, episode, step, units alive, and the result at the end) and saves it as `<map>_<alg>_<policy>_ep<i>_<run>.mp4`.
+In the **Replay** tab, select a speed (1×–8×) and press **⬇ Download**. The browser replays the episode with a title bar (policy, map, episode, step, surviving units and the result) and saves it as `<map>_<alg>_<policy>_ep<i>_<run>.<ext>`.
 
-- Chrome / Edge (version 126+) and Safari save **MP4** (H.264). Firefox can only save **WebM**, and the button says so. WebM plays in browsers and VLC; convert it with `ffmpeg -i in.webm out.mp4` if you need MP4.
-- Recording runs in real time (an episode of 30 steps at 4× takes about 9 s). Keep the tab visible while it records, because browsers pause drawing in hidden tabs.
-- Recording happens in the browser, so the server needs nothing extra (no ffmpeg).
+- Chrome and Edge (version 126 or later) and Safari save MP4 (H.264); Firefox saves WebM, as indicated on the button. WebM can be converted with `ffmpeg -i in.webm out.mp4`.
+- Recording is real-time (a 30-step episode at 4× takes about 9 s). The tab must remain visible, because browsers suspend drawing in hidden tabs.
+- Recording takes place in the browser; the server needs no additional software.
 
-## Where students are found
+## Student discovery
 
-Each `fsm_distillation.py` run saves to its own folder, `output/<map>/blue/<alg>/<run>/students/<kind>/<YYYY-MM-DD_HHMMSS>[_<STUDENT_LABEL>]/`, and the viewer lists every one (the layout is defined in `src/run_dirs.py`, which the viewer imports). Students saved before per-student folders existed (directly in `students/`, or in `fsm_distillation/results/models`) are still listed and marked "older, unversioned". Reload the page to pick up a run that finished after you opened it.
+Each `fsm_distillation.py` run saves to its own folder, `output/<map>/blue/<alg>/<run>/students/<kind>/<YYYY-MM-DD_HHMMSS>[_<STUDENT_LABEL>]/`, and the viewer lists all of them (the layout is defined in `src/run_dirs.py`, which the viewer imports). Students saved before per-student folders existed (directly in `students/`, or in `fsm_distillation/results/models`) are listed as "older, unversioned". Reload the page to include runs that finished after it was opened.
 
-## Where the data comes from
+## Data sources
 
-- `simulation.py` saves the first `REPLAY_EPISODES` (`.sim_env`) expert episodes as replays when it evaluates.
+- `simulation.py` saves the first `REPLAY_EPISODES` (`.sim_env`) evaluation episodes as replays.
 - `fsm_distillation.py` saves the first `REPLAY_EPISODES` (`.fsm_env`) of the student's final solo episodes as replays, and `<method>_<alg>_<map>_metrics.json` with the BC epochs, DAgger rounds and final result.
-- Students saved before the metrics file existed show in tab 2 without curves; re-run `fsm_distillation.py` to get them.
+- Students saved before the metrics file existed appear in tab 2 without curves.
 
-The replay format is written by `src/replay_export.py`: per step, every unit's position, health fraction, alive flag and attack target, plus blue's executed action, the expert's action and (tree / FSM students) each unit's leaf or state.
+The replay format is defined in `src/replay_export.py`: for each step, every unit's position, health fraction, alive flag and attack target, together with blue's executed action, the teacher's action and, for tree and FSM students, each unit's leaf or state.
 
-`SMAX_VIZ_SRC=/path/to/a/copy/of/src` points the viewer at another copy of the results.
+Set `SMAX_VIZ_SRC=/path/to/src` to read another copy of the results.

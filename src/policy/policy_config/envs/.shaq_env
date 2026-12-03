@@ -1,32 +1,32 @@
 # ---------------------------------------------------------------------------
-# SHAQ (ALG=shaq). Defaults from JaxMARL/baselines/QLearning/config/alg/shaq_smax.yaml
-# Credit assignment from Shapley values, estimated by the mixer.
+# SHAQ (ALG=shaq). Defaults from JaxMARL/baselines/QLearning/config/alg/shaq_smax.yaml.
+# Credit assignment from Shapley values estimated by the mixer.
 # ---------------------------------------------------------------------------
 
-# Parallel environments, and rollout length (JaxMARL uses the episode limit, 100 in SMAX).
+# Parallel environments and rollout length (JaxMARL uses the episode limit, 100 in SMAX).
 SHAQ_NUM_ENVS=8
 SHAQ_NUM_STEPS=100
 
-# Replay buffer (same meaning and memory cost as QL_BUFFER_SIZE; JaxMARL default is 3000).
+# Replay buffer, as QL_BUFFER_SIZE (JaxMARL default: 3000).
 SHAQ_BUFFER_SIZE=1500
 SHAQ_BUFFER_BATCH_SIZE=32
 
-# Agent GRU network, and whether all agents share one network.
+# Agent GRU network, and parameter sharing across agents.
 SHAQ_AGENT_HIDDEN_DIM=256
 SHAQ_AGENT_INIT_SCALE=1.0
 SHAQ_PARAMETERS_SHARING=True
 
-# Shapley-value mixer: embedding size, hypernetwork size, init scale, samples per estimate,
-# and its own learning rate.
+# Shapley-value mixer: embedding size, hypernetwork size, initial scale, samples per estimate and
+# learning rate.
 SHAQ_MIXER_EMBEDDING_DIM=64
 SHAQ_MIXER_HYPERNET_HIDDEN_DIM=256
 SHAQ_MIXER_INIT_SCALE=0.001
 SHAQ_SAMPLE_SIZE=1
 SHAQ_LR_ALPHA=0.0005
-# Fixed alpha estimates instead of learned ones (leave unset to learn them).
+# Fixed alpha estimates instead of learned ones (unset: learned).
 # SHAQ_MANUAL_ALPHA_ESTIMATES=
 
-# Epsilon-greedy exploration, decayed linearly over EPSILON_ANNEAL_TIME env steps per env.
+# Epsilon-greedy exploration, decayed linearly over EPSILON_ANNEAL_TIME steps per environment.
 SHAQ_EPSILON_START=1.0
 SHAQ_EPSILON_FINISH=0.05
 SHAQ_EPSILON_ANNEAL_TIME=100000
@@ -39,11 +39,11 @@ SHAQ_WEIGHT_DECAY_ADAM=0.000001
 SHAQ_MAX_GRAD_NORM=10
 SHAQ_TARGET_UPDATE_INTERVAL=200
 
-# Use TD(lambda) targets instead of 1-step DQN targets.
+# TD(lambda) targets instead of one-step targets.
 SHAQ_TD_LAMBDA_LOSS=False
 SHAQ_TD_LAMBDA=0.6
 
-# Greedy evaluation every TEST_INTERVAL env steps over NUM_TEST_EPISODES episodes.
+# Greedy evaluation every TEST_INTERVAL steps over NUM_TEST_EPISODES episodes.
 # TEST_INTERVAL must be at least NUM_STEPS * NUM_ENVS.
 SHAQ_NUM_TEST_EPISODES=32
 SHAQ_TEST_INTERVAL=100000

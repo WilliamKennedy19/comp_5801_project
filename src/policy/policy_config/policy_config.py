@@ -1,24 +1,42 @@
 from pathlib import Path
 from typing import Literal
 
+from pydantic import PrivateAttr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 Algorithm = Literal["ippo", "iql", "vdn", "qmix", "pqn_vdn", "transf_qmix", "shaq"]
 
-# Settings file of each algorithm, in envs/ next to this file
+# Settings files, in envs/. IQL, VDN and QMIX have one file per team, envs/<alg>/.<team>_<alg>_env
+# (team: blue or red); the other algorithms have a single file shared by both teams.
 ENVS_DIR = Path(__file__).resolve().parent / "envs"
+TEAM_ENV_ALGS = ("iql", "vdn", "qmix")
 ENV_FILES: dict[str, str] = {
     "ippo": ".ippo_env",
-    "iql": ".iql_env",
-    "vdn": ".vdn_env",
-    "qmix": ".qmix_env",
     "pqn_vdn": ".pqn_vdn_env",
     "transf_qmix": ".tmix_env",
     "shaq": ".shaq_env",
 }
+ALGORITHMS = (*TEAM_ENV_ALGS, *ENV_FILES)
 
-# .env prefix holding each algorithm's own settings (IPPO's are unprefixed).
-# IQL, VDN and QMIX share one JaxMARL config (ql_rnn_smax.yaml), so they share QL_.
+
+def env_file(alg: str, team: str = "blue") -> Path:
+    """Return the settings file of alg for team ("blue"/"red", or "blue_team"/"red_team").
+
+    Raises:
+        FileNotFoundError: if an IQL, VDN or QMIX file for that team does not exist.
+    """
+    if alg in TEAM_ENV_ALGS:
+        team = team.removesuffix("_team")
+        if team not in ("blue", "red"):
+            raise ValueError(f"Unknown team {team!r}; expected blue or red")
+        path = ENVS_DIR / alg / f".{team}_{alg}_env"
+        if not path.exists():
+            raise FileNotFoundError(f"No {team} settings for {alg}: {path} does not exist")
+        return path
+    return ENVS_DIR / ENV_FILES[alg]
+
+# Key prefix of each algorithm's settings (IPPO's are unprefixed). IQL, VDN and QMIX share one
+# JaxMARL configuration (ql_rnn_smax.yaml) and therefore the QL_ prefix.
 ALG_PREFIXES: dict[str, str] = {
     "ippo": "",
     "iql": "QL_",
@@ -29,37 +47,47 @@ ALG_PREFIXES: dict[str, str] = {
     "shaq": "SHAQ_",
 }
 
-# Settings shared by every algorithm
+# Settings common to all algorithms.
 SHARED_KEYS = ("ALG", "TOTAL_TIMESTEPS", "GAMMA", "NUM_SEEDS")
 
 
 class PolicyConfiguration(BaseSettings):
-    """Training config for the JaxMARL baselines, selected by ALG:
-      - ippo:        JaxMARL/baselines/IPPO/ippo_rnn_smax.py
+    """Training configuration for the JaxMARL baselines, selected by ALG:
+      - ippo:         JaxMARL/baselines/IPPO/ippo_rnn_smax.py
       - iql/vdn/qmix: JaxMARL/baselines/QLearning/{iql,vdn,qmix}_rnn.py
-      - pqn_vdn:     JaxMARL/baselines/QLearning/pqn_vdn_rnn.py
-      - transf_qmix: JaxMARL/baselines/QLearning/transf_qmix.py
-      - shaq:        JaxMARL/baselines/QLearning/shaq.py
+      - pqn_vdn:      JaxMARL/baselines/QLearning/pqn_vdn_rnn.py
+      - transf_qmix:  JaxMARL/baselines/QLearning/transf_qmix.py
+      - shaq:         JaxMARL/baselines/QLearning/shaq.py
 
-    Field names match the .env keys exactly. Each algorithm's settings use the prefix in
-    ALG_PREFIXES so they don't clash; train_config() strips it for make_train. Load one with
-    PolicyConfiguration.for_alg(alg), which reads that algorithm's file in envs/.
-    Defaults are from each algorithm's yaml in JaxMARL/baselines/*/config, except replay buffer
-    sizes, which are lowered to fit a 6 GB GPU.
+    Field names match the env-file keys. Each algorithm's settings carry the prefix in
+    ALG_PREFIXES; train_config() removes it for make_train. Use PolicyConfiguration.for_alg(alg, team)
+    to read an algorithm's file in envs/ (see env_file). Defaults follow the JaxMARL configurations, except that
+    replay buffer sizes are reduced to fit a 6 GB GPU.
     """
 
     model_config = SettingsConfigDict(case_sensitive=True, extra="ignore")
 
+    # The env file the configuration was read from (None when constructed directly).
+    _source: Path | None = PrivateAttr(default=None)
+
     @classmethod
-    def for_alg(cls, alg: str) -> "PolicyConfiguration":
-        """The configuration read from envs/<alg's file>."""
-        return cls(ALG=alg, _env_file=ENVS_DIR / ENV_FILES[alg])
+    def for_alg(cls, alg: str, team: str = "blue") -> "PolicyConfiguration":
+        """Read the configuration for alg and team from its file in envs/ (see env_file)."""
+        path = env_file(alg, team)
+        cfg = cls(ALG=alg, _env_file=path)
+        cfg._source = path
+        return cfg
+
+    @property
+    def source(self) -> Path | None:
+        """The env file the configuration was read from."""
+        return self._source
 
     # Algorithm
     ALG: Algorithm = "ippo"
 
     # Shared by all algorithms
-    TOTAL_TIMESTEPS: int = 2_000_000
+    TOTAL_TIMESTEPS: int = 3_000_000
     GAMMA: float = 0.99
     NUM_SEEDS: int = 1
 
@@ -194,16 +222,16 @@ class PolicyConfiguration(BaseSettings):
     SHAQ_LR_ALPHA: float = 0.0005
 
     def train_config(self, simulation: dict | None = None) -> dict:
-        """The config dict for the selected ALG's make_train.
+        """Return the configuration dictionary for the selected algorithm's make_train.
 
         Args:
-            simulation: the simulation settings (SimulationConfiguration.model_dump()), added to
-                the result because make_train also reads the environment, map and seed.
+            simulation: simulation settings (SimulationConfiguration.model_dump()), merged in
+                because make_train also reads the environment, map and seed.
         """
         values = self.model_dump()
         prefix = ALG_PREFIXES[self.ALG]
         if not prefix:
-            # IPPO: everything without an algorithm prefix
+            # IPPO: all keys without an algorithm prefix.
             prefixes = tuple(p for p in ALG_PREFIXES.values() if p)
             own = {k: v for k, v in values.items() if not k.startswith(prefixes)}
             return {**(simulation or {}), **own}

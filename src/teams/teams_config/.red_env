@@ -1,28 +1,27 @@
-# Red team settings (SMAX's "enemy" units): which policy controls red. This file is always red,
-# whichever team learns (TRAIN_TEAM in .sim_env). The policy's own parameters (hyperparameters,
-# network sizes, training budget) are in ../../policy/policy_config/envs/, the environment, map,
-# seed and evaluation settings in ../../simulation/simulation_config/.sim_env, and blue's in .blue_env.
+# Red team (SMAX enemies): the policy that controls red, whichever team is learning.
+# Policy hyperparameters: ../../policy/policy_config/envs/. Environment, map, seed and evaluation:
+# ../../simulation/simulation_config/.sim_env. Blue team: .blue_env.
 
-# Which side of the battle this team plays.
+# Side of the battle.
 TEAM=red_team
 
-# Policy that controls the team:
-#   heuristic    the environment's built-in enemy (HeuristicEnemySMAX); nothing is loaded
-#   ippo | iql | vdn | qmix | pqn_vdn | shaq   a trained network, from the newest run with
-#                weights for this map (or RUN_ID below). Played on the two-team SMAX env
-#   fsm          an extracted FSM or tree, passed to Simulation(enemy_fsm=...)
-# transf_qmix is not supported in two-team play yet.
-# With TRAIN_TEAM=red_team in .sim_env this is the algorithm red learns (iql, vdn or qmix),
-# with the hyperparameters in ../../policy/policy_config/envs/.<ALG>_env
-ALG=vdn
+# Controlling policy:
+#   heuristic    SMAX's built-in enemy (HeuristicEnemySMAX); nothing is loaded
+#   ippo | iql | vdn | qmix | pqn_vdn | shaq
+#                a trained network (newest run with weights for this map, or RUN_ID), played on
+#                the two-team SMAX environment; transf_qmix is not supported there
+#   fsm          an extracted FSM or tree, passed as Simulation(red_fsm_controller=...)
+# With TRAIN_TEAM=red_team this is the algorithm red learns (iql, vdn or qmix), using
+# ../../policy/policy_config/envs/.<ALG>_env.
+ALG=heuristic
 
-# Which trained run to load, by its folder name (e.g. 2026-11-30_222452); unset = the newest with weights.
+# Run to load, by folder name (e.g. 2026-11-30_222452). Unset: newest run with weights.
 # RUN_ID=
 
-# Which team that network was trained as: blue (a teacher playing red, output/<MAP>/blue/<ALG>/;
-# the default) or red (trained as red against a blue FSM, output/<MAP>/red/<ALG>/vs-<FSM>/).
+# Team the network was trained as: blue (a teacher, output/<MAP>/blue/<ALG>/; default) or red
+# (trained against a blue FSM, output/<MAP>/red/<ALG>/vs-<FSM>/).
 # RUN_TEAM=red
 
-# Algorithm whose observation format the policy expects; unset = ALG. Set it for fsm
-# (e.g. OBS_ALG=vdn when the FSM was distilled from a VDN expert).
+# Algorithm whose observation format the policy expects (default: ALG). Required for fsm,
+# e.g. OBS_ALG=vdn for an FSM distilled from a VDN teacher.
 # OBS_ALG=

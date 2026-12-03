@@ -7,24 +7,23 @@ from simulation.utils import masked_argmax
 
 
 class Policy:
-    """A controller for one team: maps the team's observations to one action per unit.
+    """Controller for one team: maps the team's observations to one action per unit.
 
-    Subclasses implement build(), which returns (initial hidden state, act function) with
-    act(hstate, obs_batch, done_batch, avail_batch, key) -> (hstate, actions). The act function
-    is pure, so it can be jitted. This class keeps the hidden state between calls.
+    Subclasses implement build(), which returns (initial hidden state, act function), where
+    act(hstate, obs_batch, done_batch, avail_batch, key) -> (hstate, actions) is pure and can be
+    compiled with jit. This class keeps the hidden state between calls.
 
-    Arguments shared by every subclass:
-        cfg: the algorithm's settings with the prefix stripped (HIDDEN_SIZE, not QL_HIDDEN_SIZE),
-            as SimulationConfiguration.train_config() produces them.
+    Arguments common to all subclasses:
+        cfg: the algorithm's unprefixed settings (as from Simulation.train_config()).
         env: the SMAX environment.
-        params: the trained network parameters (see PARAM_GETTERS in utils.py).
+        params: trained network parameters (see PARAM_GETTERS in utils.py).
         greedy: take the most likely action instead of sampling. Only IPPO samples; the
             Q-learning policies are always greedy.
-        agents: the names of the units this policy controls. Defaults to env.agents; pass the
-            enemy team's names to drive that side. The action count is read from the first one.
+        agents: names of the controlled units (default: env.agents); pass the enemy names to
+            control the other side. The action count is read from the first unit.
     """
 
-    # False for policies that run in numpy and can't be jitted (the FSM)
+    # False for policies that run in NumPy and cannot be compiled (the FSM).
     jittable = True
 
     def __init__(self, cfg: dict, env, params: dict, greedy: bool = True, agents: list[str] | None = None):
@@ -35,15 +34,15 @@ class Policy:
         self.reset()
 
     def build(self, cfg: dict, env, params: dict, greedy: bool, agents: list[str]):
-        """Returns (initial hidden state, act function)."""
+        """Return (initial hidden state, act function)."""
         raise NotImplementedError
 
     def reset(self):
-        """Start a new episode: return every unit to the initial hidden state."""
+        """Reset every unit to the initial hidden state at the start of an episode."""
         self.hstate = self._init_hstate
 
     def act(self, obs_batch, done_batch, avail_batch, key):
-        """One action per unit. obs_batch, done_batch and avail_batch are stacked in agent order."""
+        """Return one action per unit; inputs are stacked in agent order."""
         self.hstate, action = self._act(self.hstate, obs_batch, done_batch, avail_batch, key)
         return action
 
@@ -176,9 +175,8 @@ class FSMControllerPolicy(Policy):
     """Adapts an extracted FSM (fsm_distillation.qbn_fsm.FSMPolicy, or any object with reset()
     and __call__(obs_batch, avail_batch) -> actions) to the Policy interface.
 
-    The FSM keeps its own per-unit state, so there is no hidden state here (hstate is None) and
-    it runs in numpy, not under jit. The done flags and the key are not used: a dead unit's
-    action is ignored by the environment.
+    The FSM keeps its own per-unit state, so hstate is None, and it runs in NumPy rather than under
+    jit. The done flags and key are unused; the environment ignores dead units' actions.
     """
 
     jittable = False
@@ -210,9 +208,9 @@ POLICY_CLASSES = {
 
 def make_policy(policy_type: str, cfg: dict, env, params, greedy: bool = True,
                 agents: list[str] | None = None) -> Policy:
-    """Build the policy for policy_type: an algorithm name from POLICY_CLASSES, or "fsm".
+    """Build the policy for policy_type, an algorithm name in POLICY_CLASSES or "fsm".
 
-    For "fsm", params is the FSM object itself, and cfg, env, greedy and agents are not used.
+    For "fsm", params is the FSM object; cfg, env, greedy and agents are unused.
     """
     if policy_type == "fsm":
         return FSMControllerPolicy(params)

@@ -1,19 +1,19 @@
-"""SMAX pipeline visualizer: a small FastAPI app that serves the pipeline's saved results.
+"""SMAX pipeline viewer: a FastAPI application that serves the pipeline's saved results.
 
-It only reads files; it never trains or runs SMAX. Start it from the repository root (rl_fsm/):
+It only reads files; it does not train or run SMAX. Start it from the repository root (rl_fsm/):
 
     .venv/bin/python viz/server.py      # http://127.0.0.1:8050
 
-Where it looks (the layout is defined once, in src/run_dirs.py):
+Folder layout (defined in src/run_dirs.py):
     output/<map>/blue/<alg>/<run>/                  teachers
     output/<map>/red/<alg>/vs-<opponent>/<run>/     red runs, e.g. vs-blue-qmix-fsm-h5o4
     <run>/  run.json, train/{weights.safetensors, metrics.csv},
-            eval/{summary.json, demos.npz, expert_ep*.json}, eval_vs_<opponent>/ (the same),
+            eval/{summary.json, demos.npz, expert_ep*.json}, eval_vs_<opponent>/ (as eval/),
             students/<kind>/<student>/{<method>_<alg>_<map>*, <method>_ep*.json}
-            (students saved before per-student folders sit directly in students/)
+            (students saved before per-student folders are directly in students/)
     blue_team_policy/results/{models,demos}, fsm_distillation/results/models   (older layout)
 
-Set SMAX_VIZ_SRC to read a different copy of src/ (same folder layout).
+Set SMAX_VIZ_SRC to read another copy of src/ with the same layout.
 """
 
 import csv
@@ -38,8 +38,8 @@ LEGACY_DEMOS_DIR = SRC / "blue_team_policy" / "results" / "demos"
 LEGACY_STUDENT_DIR = SRC / "fsm_distillation" / "results" / "models"
 
 # TreeStudent must be importable to unpickle tree_<alg>_<map>.pkl, and run_dirs (standard library
-# only) defines the folder layout; both always from this repo's code, even when SMAX_VIZ_SRC points
-# at a copy of the results
+# only) defines the folder layout. Both are loaded from this repository, even when SMAX_VIZ_SRC
+# points to a copy of the results.
 sys.path.insert(0, str(HERE.parent / "src" / "fsm_distillation"))
 sys.path.insert(0, str(HERE.parent / "src"))
 import run_dirs  # noqa: E402
@@ -48,11 +48,11 @@ run_dirs.SRC_DIR, run_dirs.OUTPUT_DIR = SRC, OUTPUT_DIR
 
 METHODS = ("bc", "dagger", "tree", "qbn")
 ALGS = ("pqn_vdn", "transf_qmix", "ippo", "iql", "vdn", "qmix", "shaq")
-MAX_POINTS = 400  # training curves are thinned to this many points per run
+MAX_POINTS = 400  # training curves are reduced to at most this many points per run
 
 def finite(x):
-    """x with every NaN / infinity replaced by None, recursively. Training writes NaN when a loss
-    diverges, and Python's json happily stores it, but it isn't valid JSON for the browser."""
+    """Return x with every NaN or infinity replaced by None, recursively. Training writes NaN when
+    a loss diverges; Python's json accepts it, but it is not valid JSON for the browser."""
     if isinstance(x, float):
         return x if math.isfinite(x) else None
     if isinstance(x, dict):
@@ -63,7 +63,7 @@ def finite(x):
 
 
 class FiniteJSONResponse(JSONResponse):
-    """JSON responses with NaN / infinity sent as null (shown as gaps or "—" in the viewer)."""
+    """JSON response with NaN and infinity sent as null (shown as gaps or "—" in the viewer)."""
 
     def render(self, content) -> bytes:
         return super().render(finite(content))
@@ -73,7 +73,7 @@ app = FastAPI(title="SMAX pipeline visualizer", default_response_class=FiniteJSO
 
 
 def split_stem(stem: str) -> tuple[str, str]:
-    """"vdn_5m_vs_6m" -> ("vdn", "5m_vs_6m"); algorithm names may contain "_" (pqn_vdn)."""
+    """Split a stem such as "vdn_5m_vs_6m" into ("vdn", "5m_vs_6m"); algorithm names may contain "_"."""
     for alg in ALGS:
         if stem.startswith(alg + "_"):
             return alg, stem[len(alg) + 1 :]
@@ -93,7 +93,7 @@ def rel(path: Path) -> str:
 
 
 def inside_src(relpath: str) -> Path:
-    """A path the browser sent, refusing anything that climbs out of SRC with "..". Symlinked
+    """Resolve a path sent by the browser, rejecting any that leaves SRC through "..". Symlinked
     folders inside SRC are followed (normpath, not resolve)."""
     path = Path(os.path.normpath(SRC / relpath))
     if not path.is_relative_to(SRC) or not path.exists():
@@ -102,12 +102,12 @@ def inside_src(relpath: str) -> Path:
 
 
 def runs() -> list[Path]:
-    """Every run folder (teachers and red runs), oldest first."""
+    """Return every run folder (teachers and red runs), oldest first."""
     return run_dirs.iter_runs() if OUTPUT_DIR.exists() else []
 
 
 def other_evals(run: Path) -> list[dict]:
-    """The run's evaluations against opponents other than its own: <run>/eval_vs_<opponent>/."""
+    """Return the run's evaluations against opponents other than its own (<run>/eval_vs_<opponent>/)."""
     out = []
     for d in sorted(run.glob("eval_vs_*")):
         s = read_json(d / "summary.json")
@@ -120,16 +120,16 @@ def other_evals(run: Path) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
-# Stage 1: blue team (expert) training and evaluation
+# Stage 1: blue team (teacher) training and evaluation
 # ---------------------------------------------------------------------------
 
 
 @lru_cache(maxsize=64)
 def _metrics(path: str, mtime: float) -> dict[str, list[float]]:
-    """Training metrics CSV as columns, with the two trainer formats mapped to common names.
+    """Return a training metrics CSV as columns, mapping both trainer formats to common names.
 
-    IPPO logs "returns" and its *training* (sampled) win rate; the Q-learning trainers log
-    "returned_episode_returns" and a greedy *test* win rate as win_rate.
+    IPPO logs "returns" and its training (sampled) win rate; the Q-learning trainers log
+    "returned_episode_returns" and a greedy test win rate as win_rate.
     """
     with open(path) as f:
         rows = [{k: float(v) for k, v in r.items() if v not in ("", None)} for r in csv.DictReader(f)]
@@ -156,9 +156,9 @@ def metrics(path: Path) -> dict | None:
 
 
 def fsm_ref(path: str | None) -> dict | None:
-    """The extracted FSM a red run trained against, from the _qbn.pt path in its run.json:
-    the student's id as /api/students gives it, plus the teacher's map, algorithm and run and the
-    student's kind (qbn-h5o4) and folder name."""
+    """Describe the FSM a red run trained against, from the _qbn.pt path in its run.json: the
+    student ID as returned by /api/students, the teacher's map, algorithm and run, and the
+    student's kind (e.g. qbn-h5o4) and folder name."""
     if not path:
         return None
     where = run_dirs.parse_path(path)
@@ -175,16 +175,15 @@ def fsm_ref(path: str | None) -> dict | None:
 
 
 def expert_entries() -> list[dict]:
-    """One entry per trained run: each run folder (team "blue_team" for experts trained against the
-    heuristic, "red_team" for red trained against a blue FSM), plus legacy results/models weights
-    that haven't been imported into a run."""
+    """Return one entry per trained run (team "blue_team" for teachers, "red_team" for red runs
+    against a blue FSM), plus legacy results/models weights not yet imported into a run."""
     out, imported = [], set()
     for run in runs():
         info = read_json(run / "run.json")
         imported.add(info.get("imported_from"))
         weights, csv_path = run / "train" / "weights.safetensors", run / "train" / "metrics.csv"
         if not weights.exists() and not csv_path.exists():
-            continue  # e.g. a folder holding only student replays
+            continue  # e.g. a folder containing only student replays
         summary = read_json(run / "eval" / "summary.json")
         where = run_dirs.parse_path(run)
         red = where["team"] == "red"
@@ -264,7 +263,7 @@ def _demo_stats(path: str, mtime: float) -> dict:
 
 @app.get("/api/demos")
 def demos(path: str):
-    """Summary of an expert demonstration file (path relative to src/)."""
+    """Summary of a teacher demonstration file (path relative to src/)."""
     p = inside_src(path)
     return _demo_stats(str(p), p.stat().st_mtime)
 
@@ -277,9 +276,9 @@ STUDENT_SUFFIXES = ("_metrics.json", "_fsm.json", "_qbn.pt", "_rules.txt", ".zip
 
 
 def student_dirs() -> list[tuple[Path, str | None, str | None, str | None]]:
-    """(folder, run_id, kind, student_id) for every place students are saved: each teacher's
-    students/<kind>/<student>/ folders (student_id = that folder's name), plus students saved
-    directly in students/ or the legacy folder before per-student folders existed."""
+    """Return (folder, run_id, kind, student_id) for every student location: each teacher's
+    students/<kind>/<student>/ folders (student_id is the folder name), plus students saved directly
+    in students/ or in the legacy folder."""
     dirs = []
     for r in run_dirs.iter_runs("blue") if OUTPUT_DIR.exists() else []:
         if (r / run_dirs.STUDENTS).is_dir():
@@ -292,7 +291,7 @@ def student_dirs() -> list[tuple[Path, str | None, str | None, str | None]]:
 
 @app.get("/api/students")
 def students():
-    """Every distilled student, grouped by <method>_<alg>_<map>, with its saved metrics."""
+    """Return every distilled student, grouped by <method>_<alg>_<map>, with its saved metrics."""
     out = []
     for folder, run_id, kind, student_id in student_dirs():
         groups: dict[str, dict] = {}
@@ -320,14 +319,14 @@ def students():
 
 @app.get("/api/fsm")
 def fsm(dir: str, stem: str):
-    """The QBN finite-state machine saved by fsm_distillation.py (METHOD=qbn)."""
+    """Return the QBN finite-state machine saved by fsm_distillation.py (METHOD=qbn)."""
     return read_json(inside_src(f"{dir}/{stem}_fsm.json"))
 
 
 @lru_cache(maxsize=8)
 def _tree(path: str, mtime: float) -> dict:
     with open(path, "rb") as f:
-        student = pickle.load(f)  # the project's own TreeStudent, saved by fsm_distillation.py
+        student = pickle.load(f)  # the project's TreeStudent, saved by fsm_distillation.py
     t = student.tree.tree_
     classes = [int(c) for c in student.tree.classes_]
     action_names = list(student.action_names)
@@ -352,7 +351,7 @@ def _tree(path: str, mtime: float) -> dict:
 
 @app.get("/api/tree")
 def tree(dir: str, stem: str):
-    """The decision tree saved by fsm_distillation.py (METHOD=tree), as a node list."""
+    """Return the decision tree saved by fsm_distillation.py (METHOD=tree) as a node list."""
     path = inside_src(f"{dir}/{stem}.pkl")
     return _tree(str(path), path.stat().st_mtime)
 
@@ -366,16 +365,16 @@ def tree(dir: str, stem: str):
 def _replay_meta(path: str, mtime: float) -> dict | None:
     data = read_json(Path(path))
     if "meta" not in data or "frames" not in data:
-        return None  # summary.json and other non-replay files
+        return None  # summary.json and other files that are not replays
     return {**data["meta"], "num_allies": data["env"]["num_allies"], "num_enemies": data["env"]["num_enemies"]}
 
 
 @app.get("/api/replays")
 def replays():
-    """Every saved replay, newest run first."""
+    """Return every saved replay, newest run first."""
     out = []
     for run in runs():
-        # alg_dir: the run's place, e.g. blue/qmix or red/vdn/vs-blue-qmix-fsm-h5o4
+        # alg_dir: the run's location, e.g. blue/qmix or red/vdn/vs-blue-qmix-fsm-h5o4
         where, alg_dir = run_dirs.parse_path(run), "/".join(run.relative_to(OUTPUT_DIR).parts[1:-1])
         paths = [*run.glob("eval*/*.json"), *run.glob("students/*.json"), *run.glob("students/*/*/*.json")]
         for path in paths:

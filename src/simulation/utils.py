@@ -9,7 +9,7 @@ from baselines.QLearning import iql_rnn, pqn_vdn_rnn, qmix_rnn, shaq, transf_qmi
 
 import run_dirs
 
-# Q-learning baselines; each provides make_train(config, env)
+# Q-learning baselines; each provides make_train(config, env).
 LEARNING_MODULES = {
     "iql": iql_rnn,
     "vdn": vdn_rnn,
@@ -33,6 +33,7 @@ PARAM_GETTERS = {
 }
 
 def log_metrics(history:list, metrics: dict):
+    """Append one update's metrics to history and print a summary line."""
     row = {k: float(v) for k, v in metrics.items()}
     row.setdefault("env_step", row.get("timestep"))
     if "test_returned_won_episode" in row:
@@ -56,7 +57,7 @@ def log_metrics(history:list, metrics: dict):
 
 
 def save_metrics(history: list[dict], path: Path):
-    """Save per-update training metrics (from train_alg) to a CSV for plotting."""
+    """Save per-update training metrics to a CSV file."""
     with open(path, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=list(history[0].keys()))
         writer.writeheader()
@@ -64,10 +65,10 @@ def save_metrics(history: list[dict], path: Path):
 
 
 def stack_demos(episodes: list[dict]) -> dict[str, np.ndarray]:
-    """Concatenate per-episode demos, adding "episode" (N,): the episode each row came from.
+    """Concatenate per-episode demonstrations and add "episode" (N,), each row's episode index.
 
-    Rows from one episode are highly correlated, so a validation split should hold out whole
-    episodes rather than random rows.
+    Rows within an episode are strongly correlated, so validation splits should hold out whole
+    episodes.
     """
     stacked = {k: np.concatenate([d[k] for d in episodes]) for k in episodes[0]}
     stacked["episode"] = np.concatenate(
@@ -77,16 +78,16 @@ def stack_demos(episodes: list[dict]) -> dict[str, np.ndarray]:
 
 
 def demo_names(env, demos: dict) -> dict[str, np.ndarray]:
-    """Readable names for the observation features and actions, saved alongside the demos.
+    """Return readable names for the observation features and actions, saved with the demos.
 
-    The decision-tree rules and the extracted FSM use them instead of column numbers.
+    Decision-tree rules and extracted FSMs use these names instead of column indices.
 
-    Observation layout (SMAX "unit_list"): for each other ally (in index order, skipping the
-    observing unit), then each enemy, the unit's features relative to the observer; then the
-    observer's own features; then (Q-learning algorithms only) a one-hot agent id. Names fall
-    back to obs_<i> if the layout doesn't match, e.g. for TransfQMIX's per-unit matrices.
+    Observation layout (SMAX "unit_list"): the features of each other ally (in index order,
+    excluding the observer) and each enemy, relative to the observer; the observer's own
+    features; and, for the Q-learning algorithms, a one-hot agent ID. If the layout does not
+    match (e.g. TransfQMIX's per-unit matrices), names default to obs_<i>.
     """
-    smax = getattr(env, "_env", env)  # the HeuristicEnemySMAX wrapper holds the SMAX env
+    smax = getattr(env, "_env", env)  # HeuristicEnemySMAX wraps the SMAX environment
     type_names = list(smax.unit_type_names)
 
     def readable(feature: str) -> str:
@@ -119,17 +120,18 @@ def demo_names(env, demos: dict) -> dict[str, np.ndarray]:
     return {"feature_names": np.array(feature_names), "action_names": np.array(action_names)}
 
 
-# Policy helper functions
+# Policy helpers
 
 def masked_argmax(q_vals, avail_batch):
-    """Greedy action per agent among the legal actions. q_vals, avail_batch: (num_agents, n_actions)."""
+    """Return each agent's greedy legal action. q_vals, avail_batch: (num_agents, n_actions)."""
     return jnp.argmax(q_vals - (1 - avail_batch) * 1e10, axis=-1)
 
 def match_network_sizes(cfg: dict, params: dict) -> dict:
-    """Take the layer sizes from the saved weights, so a later .env change doesn't break loading.
+    """Override layer sizes in cfg with those stored in the weights, so that later changes to the
+    env files do not prevent loading.
 
-    cfg is the algorithm's prefix-stripped settings and must include "ALG". Only IPPO, IQL, VDN
-    and QMIX store their sizes in the weights; for the others the sizes in cfg must match training.
+    cfg holds the algorithm's unprefixed settings and must include "ALG". Sizes can be read from
+    the weights for IPPO, IQL, VDN and QMIX only; for the others, cfg must match training.
     """
     p = params["params"]
     if cfg["ALG"] == "ippo":

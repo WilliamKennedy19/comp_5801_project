@@ -1,83 +1,77 @@
-# Simulation settings: the environment, the run, and evaluation. Anything that belongs to one
-# team (which algorithm or policy controls it, its hyperparameters, network sizes, training
-# budget) goes in that team's env file, not here.
+# Simulation settings: environment, run behaviour and evaluation.
+# Team-specific settings (policy, hyperparameters, network sizes, training budget) belong in the
+# team and policy env files.
 
 # ---------------------------------------------------------------------------
 # Environment
 # ---------------------------------------------------------------------------
 
-# Environment class for blue training: allies (blue) learn; enemies (red) use the built-in
-# heuristic. Ignored when TRAIN_TEAM=red_team, which uses FSMAllySMAX (blue played by an FSM).
+# Environment class when blue trains: blue (allies) learns, red (enemies) uses the built-in
+# heuristic. Ignored when TRAIN_TEAM=red_team, which uses FSMAllySMAX.
 ENV_NAME=HeuristicEnemySMAX
 
-# SMAX scenario passed to map_name_to_scenario (e.g. 3m, 2s3z, 5m_vs_6m, 3s5z).
-# Must be the map the blue FSM was extracted on when TRAIN_TEAM=red_team
-MAP_NAME=3m
+# SMAX scenario (e.g. 3m, 2s3z, 5m_vs_6m, 3s5z). With TRAIN_TEAM=red_team it must match the map
+# the blue FSM was extracted on.
+MAP_NAME=10m_vs_11m
 
-# ENV_KWARGS (nested in the yaml, so not expressible directly in .env) are passed
-# to HeuristicEnemySMAX(...). Defaults:
-#   see_enemy_actions=True   observations include enemies' last actions
-#   walls_cause_death=True   units that walk into the map edge die
-#   attack_mode=closest      heuristic enemy targets the closest ally ("closest" | "random")
-
-ENV_KWARGS={"see_enemy_actions": true, "walls_cause_death": false, "attack_mode": "closest"}
+# Keyword arguments for the environment (JSON). Defaults:
+#   see_enemy_actions=true   observations include enemies' last actions
+#   walls_cause_death=true   units that move into the map edge die
+#   attack_mode=closest      heuristic target selection: closest | random
+ENV_KWARGS={"see_enemy_actions": true, "walls_cause_death": true, "attack_mode": "closest"}
 
 # ---------------------------------------------------------------------------
-# What a run does
+# Run behaviour
 # ---------------------------------------------------------------------------
 
-# Train the learning team's policy in a new run folder
-TRAIN=False
+# Train the learning team in a new run folder.
+TRAIN=True
 
-# Evaluate a run's policy and save its summary, demos and replays. Evaluates the run just
-# trained, else RUN_ID, else the newest run with trained weights
+# Evaluate a run and save its summary, demonstrations and replays. Evaluates the run just
+# trained; otherwise RUN_ID, or the newest run with trained weights.
 EVALUATE=True
 
-# Which team learns:
-#   blue_team  blue's ALG (.blue_env) learns against the heuristic red team (runs in output/<MAP>/blue/<ALG>/)
-#   red_team   red's ALG (.red_env: iql, vdn or qmix) learns against blue played by the FSM in
-#              .blue_env (ALG=fsm, FSM_PATH=...); runs in output/<MAP>/red/<ALG>/vs-<FSM>/,
-#              e.g. red/vdn/vs-blue-qmix-fsm-h5o4/ (named from FSM_PATH)
-#   With TRAIN=False and a trained network as blue in .blue_env (ALG=vdn, RUN_ID), red_team
-#   evaluates the red run (RUN_ID below) against that network instead of the FSM (results in
-#   <red run>/eval_vs_blue-<ALG>/).
-TRAIN_TEAM=red_team
+# Learning team:
+#   blue_team  blue's ALG (.blue_env) trains against the heuristic red team.
+#              Runs: output/<MAP>/blue/<ALG>/
+#   red_team   red's ALG (.red_env: iql, vdn or qmix) trains against the FSM in .blue_env
+#              (ALG=fsm, FSM_PATH). Runs: output/<MAP>/red/<ALG>/vs-<FSM>/
+# With TRAIN=False and a trained network in .blue_env, red_team evaluates the red run against
+# that network instead (results in <run>/eval_vs_blue-<ALG>/).
+TRAIN_TEAM=blue_team
 
-# Red training against the blue FSM only: potential-based reward for red closing in on blue
-# (0 = off). Each step adds gamma*phi(s') - phi(s), phi = -value x mean distance from red to the
-# nearest blue / map width, and phi = 0 when the episode ends. It sums to a constant per episode, so
-# which policy is best is unchanged (Ng et al. 1999); it only helps red find a blue team that waits
-# out of sight. 0.5: closing ~15 units earns ~0.23 in total, vs 2 for a win. Evaluation never uses
-# it, and wins are counted from the units left alive
+# Red training only: potential-based reward for approaching blue (0 = off). Each step adds
+# gamma*phi(s') - phi(s), with phi = -value * (mean distance from red to the nearest blue) / map
+# width, and phi = 0 at episode end. The total is constant per episode, so the optimal policy is
+# unchanged (Ng et al., 1999). Not applied during evaluation; wins are counted from surviving units.
 RED_APPROACH_SHAPING=2
 
 # ---------------------------------------------------------------------------
-# Output runs: <run>/{run.json, train/, eval/, students/} (see src/run_dirs.py)
+# Run folders: <run>/{run.json, train/, eval/, students/} (see src/run_dirs.py)
 # ---------------------------------------------------------------------------
 
-# Optional label added to the new run's folder name (<YYYY-MM-DD_HHMMSS>_<label>). The team,
-# algorithm and opponent are already in the path, so only add what they don't say, e.g. lowlr
-RUN_LABEL=vs-fsm-qmix-qbn-1-2
+# Optional suffix for new run folders (<YYYY-MM-DD_HHMMSS>_<label>). Team, algorithm and opponent
+# are already part of the path.
+RUN_LABEL=
 
-# Which run to evaluate (TRAIN=False), by its folder name, e.g. 2026-11-12_214029_hidden128, in
-# output/<MAP>/blue/<ALG>/ (red/<ALG>/vs-*/ when TRAIN_TEAM=red_team). Leave unset to use the newest
-# run that has trained weights.
-# Distillation doesn't read this: it uses EXPERT_RUN in .fsm_env.
-RUN_ID=20261130-222452_vs-fsm-qmix-qbn-1-2
+# Run to evaluate when TRAIN=False, by folder name (e.g. 2026-11-12_214029). Unset: the newest
+# run with trained weights (for red against an FSM, the newest run against FSM_PATH).
+# Not used by distillation, which reads EXPERT_RUN in .fsm_env.
+RUN_ID=
 
 # ---------------------------------------------------------------------------
 # Evaluation
 # ---------------------------------------------------------------------------
 
-# Episodes to play (all are saved as demos; ~200 is plenty for BC / QBN)
+# Evaluation episodes; all are saved as demonstrations (200 or more is recommended for distillation).
 EPISODES=300
 
-# The first N episodes are also saved as replays for the visualizer (0 = none)
+# Number of episodes also saved as replays for the viewer (0 = none).
 REPLAY_EPISODES=5
 
 # ---------------------------------------------------------------------------
 # Seed
 # ---------------------------------------------------------------------------
 
-# Base PRNG seed.
+# Base random seed.
 SEED=0

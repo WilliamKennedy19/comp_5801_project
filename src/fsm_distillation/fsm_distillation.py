@@ -1,24 +1,25 @@
-"""Distil a trained blue-team policy into a smaller, more interpretable one.
+"""Distil a trained blue-team policy into a smaller, more interpretable student.
 
-The expert's demonstrations come from simulation/simulation.py (EVALUATE=True), which saves one row
-per alive blue agent per step: "obs", "avail" (legal-action mask), "acts", the expert's recurrent state
-"hidden", and "agent"/"step"/"episode" ids. Every unit is one sample, so a single shared student
-is learned for all units.
+Demonstrations come from simulation/simulation.py (EVALUATE=True), which saves one row per
+surviving blue unit per step: "obs", "avail" (legal-action mask), "acts", the teacher's recurrent
+state "hidden", and the "agent", "step" and "episode" indices. Each unit is one sample, so a single
+shared student is learned for all units.
 
-METHOD selects the student (config/fsm_distill/.fsm_env):
-  bc      feed-forward network, behaviour cloning on the saved demos only
-  dagger  feed-forward network, BC then DAgger rounds: the student plays in SMAX, the expert
-          labels the states it reaches, and the student is retrained on everything collected
-  tree    decision tree trained by the same DAgger loop (VIPER-style; tree_policy.py)
-  qbn     finite-state machine extracted from the expert's recurrent memory with quantised
-          bottleneck networks (Koul et al., 2019; qbn_fsm.py)
+METHOD (config/fsm_distill/.fsm_env) selects the student:
+  bc      feed-forward network, behaviour cloning on the saved demonstrations
+  dagger  feed-forward network, BC followed by DAgger rounds: the student plays in SMAX, the
+          teacher labels the states reached, and the student is retrained on all collected data
+  tree    decision tree trained with the same DAgger loop (VIPER-style; tree_policy.py)
+  qbn     finite-state machine extracted from the teacher's recurrent memory with quantised
+          bottleneck networks (Koul et al., 2019; qbn_fsm.py, mmn.py)
 
-The expert is the run folder EXPERT_RUN in .fsm_env (output/<MAP>/blue/<ALG>/<run>), else the newest
-blue run with weights and demos. Its map, algorithm and environment come from that folder and its
-run.json, so this script reads no other module's env files (.sim_env, .blue_env, .red_env).
+The teacher is the run folder EXPERT_RUN (output/<MAP>/blue/<ALG>/<run>), or the newest blue run
+with weights and demonstrations. Its map, algorithm and environment are read from the folder and
+its run.json; no other env files (.sim_env, .blue_env, .red_env) are read.
 
-imitation's DAggerTrainer needs a single-agent gymnasium env, so the DAgger rounds are run here on
-top of Simulation's episode runner, reusing imitation's bc.BC and LinearBetaSchedule.
+imitation's DAggerTrainer requires a single-agent gymnasium environment, so the DAgger rounds are
+implemented here on top of the simulation's episode runner, reusing imitation's bc.BC and
+LinearBetaSchedule.
 
 Usage (from rl_fsm/):
     python src/simulation/simulation.py
@@ -30,10 +31,10 @@ import os
 import sys
 from pathlib import Path
 
-# Allocate GPU memory as needed (see simulation.py); set before anything loads JAX
+# Allocate GPU memory on demand (see simulation.py); must be set before JAX is loaded.
 os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 
-# Make src/ and this folder's modules importable regardless of the working directory
+# Make src/ and this folder's modules importable from any working directory.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -47,18 +48,17 @@ from imitation.algorithms import bc, dagger
 from imitation.data import types
 from stable_baselines3.common.policies import ActorCriticPolicy
 
-# Demos and students live in the expert's run folder (output/<MAP>/blue/<ALG>/<run>/{eval,students})
+# Demonstrations and students are stored in the teacher's run folder (output/<MAP>/blue/<ALG>/<run>/).
 
-# Per-row arrays in the demos; the rest (episode_won, feature_names, action_names) are per-file
+# Per-row demonstration arrays; the others (episode_won, feature_names, action_names) are per file.
 ROW_KEYS = ("obs", "avail", "acts", "episode", "hidden", "agent", "step")
 
 fsm_distill_config = FSMDistillationConfiguration()
 
-# Metrics collected during the run, saved to <stem>_metrics.json for the visualizer:
-# "bc" one row per epoch, "dagger" one row per round, "qbn_dagger" one row per QBN DAgger round,
-# "history" one row per epoch of the other training phases ({"phase", "epoch", ...}: hidden_qbn,
-# obs_qbn, finetune, qbn_dagger_finetune), "final" the end result. The file is rewritten after
-# every row, so a run in progress (or one that crashed) can be viewed in the visualizer.
+# Metrics saved to <stem>_metrics.json for the viewer: "bc" (one row per epoch), "dagger" (one row
+# per round), "qbn_dagger" (one row per QBN DAgger round), "history" (one row per epoch of the other
+# phases: hidden_qbn, obs_qbn, finetune, qbn_dagger_finetune) and "final". The file is rewritten
+# after every row, so runs in progress or interrupted runs can be viewed.
 RESULTS: dict = {"bc": [], "dagger": [], "history": [], "final": {}}
 METRICS_FILE: dict = {"path": None, "cfg": None}
 
@@ -71,12 +71,12 @@ def save_metrics():
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps({"method": cfg.METHOD, "alg": cfg.ALG, "map": cfg.MAP_NAME,
                                "settings": cfg.model_dump(mode="json"), **RESULTS}, indent=1))
-    tmp.replace(path)  # atomic, so the visualizer never reads a half-written file
+    tmp.replace(path)  # atomic replace, so the viewer never reads a partially written file
 
 
 def log_history(phase: str, offset: int = 0):
     """on_epoch callback: record one row of a training phase in RESULTS["history"] and save.
-    offset shifts the epoch number (QBN DAgger numbers its fine-tune epochs across rounds)."""
+    offset shifts the epoch number (QBN DAgger numbers its fine-tuning epochs across rounds)."""
     def on_epoch(epoch: int, metrics: dict):
         RESULTS["history"].append({"phase": phase, "epoch": epoch + offset, **metrics})
         save_metrics()
@@ -85,16 +85,15 @@ def log_history(phase: str, offset: int = 0):
 
 def resolve_expert(cfg: FSMDistillationConfiguration, expert_run: Path | str | None = None
                    ) -> FSMDistillationConfiguration:
-    """Choose the expert run and fill in ALG and MAP_NAME from it.
+    """Select the teacher run and set ALG and MAP_NAME from it.
 
     Args:
         cfg: the .fsm_env settings.
-        expert_run: a run folder that overrides EXPERT_RUN (pipeline.py passes the run it just
-            trained).
+        expert_run: run folder overriding EXPERT_RUN (pipeline.py passes the run it trained).
 
     Returns:
         cfg with EXPERT_RUN set to the run folder (relative to src/ when inside it), and ALG and
-        MAP_NAME set from the folder's place in output/<MAP>/blue/<ALG>/<run>.
+        MAP_NAME taken from its position in output/<MAP>/blue/<ALG>/<run>.
     """
     chosen = expert_run or cfg.EXPERT_RUN
     if chosen:
@@ -124,13 +123,13 @@ def resolve_expert(cfg: FSMDistillationConfiguration, expert_run: Path | str | N
 
 
 def expert_run_dir(cfg: FSMDistillationConfiguration) -> Path:
-    """The expert's run folder (cfg must have been through resolve_expert). Its demos, weights
-    and students all belong to this one run."""
+    """Return the teacher's run folder (cfg must have passed through resolve_expert). Its
+    demonstrations, weights and students all belong to this run."""
     return run_dirs.resolve_run_path(cfg.EXPERT_RUN)
 
 
 def load_demos(cfg: FSMDistillationConfiguration) -> dict[str, np.ndarray]:
-    """Load the expert's demonstrations, <EXPERT_RUN>/eval/demos.npz, saved by simulation.py's evaluation."""
+    """Load the teacher's demonstrations from <EXPERT_RUN>/eval/demos.npz."""
     path = expert_run_dir(cfg) / run_dirs.DEMOS
     if not path.exists():
         sys.exit(f"No demonstrations at {path}. Save them first with simulation/simulation.py on that "
@@ -144,8 +143,8 @@ def load_demos(cfg: FSMDistillationConfiguration) -> dict[str, np.ndarray]:
 def split_demos(demos: dict, val_fraction: float, rng: np.random.Generator) -> tuple[dict, dict]:
     """Split into training and validation sets by holding out whole episodes.
 
-    Neighbouring steps of one episode look alike, so splitting random rows would let the student
-    be validated on near-copies of its training data.
+    Consecutive steps of an episode are similar, so splitting random rows would validate the student
+    on near-copies of its training data.
     """
     if "episode" not in demos:
         sys.exit("Demos have no episode ids. Re-save them with simulation/simulation.py (TRAIN=False).")
@@ -165,21 +164,21 @@ def split_demos(demos: dict, val_fraction: float, rng: np.random.Generator) -> t
 
 
 def names(demos: dict, key: str) -> list[str] | None:
-    """Feature or action names saved with the demos (None for demos saved before they were)."""
+    """Return the feature or action names saved with the demonstrations (None for older files)."""
     return [str(n) for n in demos[key]] if key in demos else None
 
 
 # ---------------------------------------------------------------------------
-# Agreement with the expert (any student with predict(obs, avail=None) -> actions)
+# Agreement with the teacher (any student with predict(obs, avail=None) -> actions)
 # ---------------------------------------------------------------------------
 
 
 def evaluate_agreement(predict, demos: dict) -> dict[str, float]:
-    """How often the student picks the expert's action.
+    """Measure how often the student selects the teacher's action.
 
     Returns:
-        dict: "accuracy" (raw argmax), "masked_accuracy" (argmax over legal actions, as the student
-            would act in SMAX) and "illegal_rate" (raw argmax is an illegal action).
+        dict: "accuracy" (unrestricted argmax), "masked_accuracy" (argmax over legal actions, as the
+            student acts in SMAX) and "illegal_rate" (fraction of unrestricted choices that are illegal).
     """
     raw = predict(demos["obs"])
     masked = predict(demos["obs"], demos["avail"])
@@ -205,7 +204,7 @@ def format_agreement(predict, val_demos: dict) -> str:
 
 
 def make_transitions(demos: dict) -> types.Transitions:
-    """Wrap (obs, acts) as imitation Transitions. BC only uses obs and acts; the rest are placeholders."""
+    """Wrap (obs, acts) as imitation Transitions; BC uses only obs and acts, the rest are placeholders."""
     obs = demos["obs"].astype(np.float32)
     n = len(obs)
     return types.Transitions(
@@ -220,13 +219,13 @@ def make_transitions(demos: dict) -> types.Transitions:
 def make_bc_trainer(
     cfg: FSMDistillationConfiguration, demos: dict, rng: np.random.Generator
 ) -> bc.BC:
-    """BC trainer for a feed-forward student matching the expert's observation and action sizes."""
+    """Return a BC trainer for a feed-forward student with the teacher's observation and action sizes."""
     observation_space = gym.spaces.Box(-np.inf, np.inf, (demos["obs"].shape[1],), np.float32)
     action_space = gym.spaces.Discrete(demos["avail"].shape[1])
     policy = ActorCriticPolicy(
         observation_space=observation_space,
         action_space=action_space,
-        # BC builds its own optimiser from optimizer_kwargs; this schedule is unused
+        # BC creates its own optimiser from optimizer_kwargs; this schedule is not used.
         lr_schedule=lambda _: cfg.BC_LR,
         net_arch=cfg.BC_HIDDEN_SIZES,
     )
@@ -244,7 +243,7 @@ def make_bc_trainer(
 
 
 def predict_actions(policy: ActorCriticPolicy, obs: np.ndarray, avail: np.ndarray | None = None) -> np.ndarray:
-    """Student's most likely action per row, restricted to the legal actions when avail is given."""
+    """Return the student's most likely action per row, restricted to legal actions when avail is given."""
     with th.no_grad():
         obs_t = th.as_tensor(obs, dtype=th.float32, device=policy.device)
         logits = policy.get_distribution(obs_t).distribution.logits.cpu().numpy()
@@ -264,7 +263,7 @@ class NetworkStudent:
         return predict_actions(self.bc_trainer.policy, obs, avail)
 
     def fit(self, data: dict):
-        """Continue training on all rows so far."""
+        """Continue training on all rows collected so far."""
         self.bc_trainer.set_demonstrations(make_transitions(data))
         self.bc_trainer.train(n_epochs=self.epochs_per_round, progress_bar=False)
 
@@ -279,7 +278,7 @@ class NetworkStudent:
 
 
 def train_bc(cfg: FSMDistillationConfiguration, train_demos: dict, val_demos: dict) -> NetworkStudent:
-    """Clone the demos into a feed-forward student, printing validation agreement each epoch."""
+    """Clone the demonstrations into a feed-forward student, printing validation agreement each epoch."""
     bc_trainer = make_bc_trainer(cfg, train_demos, np.random.default_rng(cfg.SEED))
     student = NetworkStudent(bc_trainer, cfg.DAGGER_EPOCHS_PER_ROUND)
 
@@ -304,17 +303,15 @@ def train_bc(cfg: FSMDistillationConfiguration, train_demos: dict, val_demos: di
 
 
 def make_expert_runner(cfg: FSMDistillationConfiguration):
-    """The trained expert's episode runner: Simulation.make_episode_runner on the expert's run,
+    """Return the teacher's episode runner: Simulation.make_episode_runner on the teacher run,
     always against the heuristic red team and acting greedily.
 
-    Everything the simulation needs is passed in explicitly: the environment (ENV_NAME,
-    ENV_KWARGS) and the expert's policy settings come from the run's run.json, so the
-    simulation and team env files are not read.
-
-    Imported here rather than at the top so METHOD=bc never loads JAX or the SMAX env.
+    All simulation inputs are passed explicitly: the environment (ENV_NAME, ENV_KWARGS) and the
+    teacher's policy settings come from the run's run.json, so the simulation and team env files are
+    not read. Imported locally so that METHOD=bc does not load JAX or SMAX.
 
     Returns:
-        tuple: (env, run_episode), run_episode(rng, student=None, beta=1.0, record=None)
+        tuple: (env, run_episode), with run_episode(rng, student=None, beta=1.0, record=None)
             -> (state_seq, won, blue_return, demos).
     """
     from simulation.simulation import Simulation
@@ -327,7 +324,7 @@ def make_expert_runner(cfg: FSMDistillationConfiguration):
         sys.exit(f"No trained weights at {run_dir / run_dirs.WEIGHTS}.")
     recorded = run_dirs.read_run_json(run_dir).get("config", {})
     env_settings = {k: recorded[k] for k in ("ENV_NAME", "ENV_KWARGS") if k in recorded}
-    # _env_file=None: only the values given here and the class defaults, no env files
+    # _env_file=None: only the values given here and the class defaults; no env files are read.
     sim = Simulation(
         SimulationConfiguration(_env_file=None, MAP_NAME=cfg.MAP_NAME, TRAIN=False, TRAIN_TEAM="blue_team",
                                 RUN_ID=run_dir.name, SEED=cfg.SEED, **env_settings),
@@ -335,8 +332,8 @@ def make_expert_runner(cfg: FSMDistillationConfiguration):
         red=RedTeam(RedTeamConfiguration(_env_file=None, ALG="heuristic")),
     )
     env = sim.make_env()
-    # The settings the expert was trained with; layer sizes are taken from the weights either way.
-    # Runs imported from before run.json recorded them fall back to the policy module's defaults.
+    # Settings the teacher was trained with (layer sizes are read from the weights). Runs imported
+    # before run.json recorded them use the policy module's defaults.
     policy_cfg = {**sim.train_config(), **recorded}
     policy = sim.blue.load_policy(env, policy_cfg, cfg.MAP_NAME, run_id=run_dir.name, greedy=True)
     print(f"Expert: {run_dir / run_dirs.WEIGHTS}")
@@ -345,13 +342,13 @@ def make_expert_runner(cfg: FSMDistillationConfiguration):
 
 def play_episodes(run_episode, keys, student, beta: float, replay: dict | None = None
                   ) -> tuple[list[dict], float]:
-    """Play one episode per key; returns (each episode's expert-labelled demos, win rate).
+    """Play one episode per key and return (the teacher-labelled demonstrations, win rate).
 
-    replay: {"env", "dir", "n", "meta"} to save the first n episodes as visualizer replays.
+    replay: {"env", "dir", "n", "meta"} to save the first n episodes as replays.
     """
     episodes, wins = [], 0
     for i, key in enumerate(keys):
-        if hasattr(student, "reset"):  # stateful students (the FSM) start each episode afresh
+        if hasattr(student, "reset"):  # stateful students (the FSM) start each episode from the initial state
             student.reset()
         record = [] if replay and i < replay["n"] else None
         state_seq, won, blue_return, demos = run_episode(key, student=student, beta=beta, record=record)
@@ -369,13 +366,13 @@ def play_episodes(run_episode, keys, student, beta: float, replay: dict | None =
 
 
 def student_replay(cfg: FSMDistillationConfiguration, env, stem: Path, kind: str | None) -> dict | None:
-    """Replay settings for the final student-alone episodes (None when REPLAY_EPISODES=0).
+    """Return replay settings for the final solo episodes (None when REPLAY_EPISODES=0).
 
-    kind: "tree" or "fsm" when the replays record each unit's tree leaf / FSM state.
+    kind: "tree" or "fsm" when the replays record each unit's tree leaf or FSM state.
     """
     if cfg.REPLAY_EPISODES <= 0:
         return None
-    # Next to the student's own files (<run>/students/<kind>/<student>/)
+    # Stored with the student's files (<run>/students/<kind>/<student>/).
     print(f"Saving {cfg.REPLAY_EPISODES} replays of the student to {stem.parent}")
     return {
         "env": env,
@@ -388,13 +385,13 @@ def student_replay(cfg: FSMDistillationConfiguration, env, stem: Path, kind: str
 
 def run_dagger(cfg: FSMDistillationConfiguration, student, train_demos: dict, val_demos: dict,
                stem: Path, kind: str | None = None) -> float:
-    """DAgger, starting from a student already fitted to train_demos: each round the student plays
-    (mixed with the expert with probability beta), the expert labels every state reached, and the
-    student is refitted on all data so far. The held-out val_demos stay fixed so agreement is
-    comparable across rounds.
+    """Run DAgger from a student already fitted to train_demos. Each round the student plays
+    (mixed with the teacher with probability beta), the teacher labels every state reached, and the
+    student is refitted on all data. val_demos remain fixed so that agreement is comparable across
+    rounds.
 
     Returns:
-        float: the final student's win rate playing alone.
+        float: the final student's solo win rate.
     """
     import jax
 
@@ -415,7 +412,7 @@ def run_dagger(cfg: FSMDistillationConfiguration, student, train_demos: dict, va
         key, *keys = jax.random.split(key, cfg.DAGGER_EPISODES_PER_ROUND + 1)
         episodes, win_rate = play_episodes(run_episode, keys, act, beta)
 
-        # Aggregate: the new states, labelled with what the expert would have done
+        # Aggregate: the new states, labelled with the teacher's actions.
         data = {k: np.concatenate([data[k]] + [d[k] for d in episodes]) for k in data}
         student.fit(data)
 
@@ -437,12 +434,12 @@ def run_dagger(cfg: FSMDistillationConfiguration, student, train_demos: dict, va
 
 def evaluate_alone(cfg: FSMDistillationConfiguration, student, val_demos: dict, stem: Path,
                    n_episodes: int, kind: str | None = None, runner=None, key=None) -> float:
-    """Play n_episodes in SMAX with the student alone (beta = 0), save the first REPLAY_EPISODES
-    as replays, and record the win rate and validation agreement in RESULTS["final"].
+    """Play n_episodes with the student alone (beta = 0), save the first REPLAY_EPISODES as
+    replays, and record the win rate and validation agreement in RESULTS["final"].
 
     Args:
         runner: (env, run_episode) from make_expert_runner, if already built.
-        key: PRNG key the episodes are split from (default: from SEED).
+        key: PRNG key from which the episodes are split (default: from SEED).
 
     Returns:
         float: the student's win rate.
@@ -454,7 +451,7 @@ def evaluate_alone(cfg: FSMDistillationConfiguration, student, val_demos: dict, 
     def act(obs_batch: np.ndarray, avail_batch: np.ndarray) -> np.ndarray:
         return student.predict(obs_batch, avail_batch).astype(np.int32)
 
-    # The tree is called directly so its leaves (self.state) are recorded in the replays
+    # The tree is called directly so that its leaves (self.state) are recorded in the replays.
     final_student = student if callable(student) else act
     key = jax.random.PRNGKey(cfg.SEED) if key is None else key
     _, *keys = jax.random.split(key, n_episodes + 1)
@@ -468,7 +465,7 @@ def evaluate_alone(cfg: FSMDistillationConfiguration, student, val_demos: dict, 
 
 def run_tree(cfg: FSMDistillationConfiguration, demos: dict, train_demos: dict, val_demos: dict,
              stem: Path):
-    """METHOD=tree: fit a decision tree to the demos, refine it with DAgger, return it."""
+    """METHOD=tree: fit a decision tree to the demonstrations, refine it with DAgger and return it."""
     from tree_policy import TreeStudent
 
     student = TreeStudent(
@@ -486,13 +483,20 @@ def run_tree(cfg: FSMDistillationConfiguration, demos: dict, train_demos: dict, 
 
 
 # ---------------------------------------------------------------------------
-# FSM from the expert's memory (METHOD=qbn)
+# FSM from the teacher's memory (METHOD=qbn)
 # ---------------------------------------------------------------------------
 
 
+@th.no_grad()
+def feature_rows(expert, obs: np.ndarray, device) -> np.ndarray:
+    """Return the teacher's features f_t (mmn.TorchRNNQ.features) for flat observation rows."""
+    rows = th.tensor(obs, dtype=th.float32).split(65536)
+    return np.concatenate([expert.features(x.to(device)).cpu().numpy() for x in rows])
+
+
 def run_qbn_fsm(cfg: FSMDistillationConfiguration, demos: dict, train: dict, val: dict, stem: Path):
-    """METHOD=qbn: quantise the expert's hidden states and observations, extract and minimise the
-    FSM, evaluate it offline (held-out episodes) and online (playing SMAX), and save it."""
+    """METHOD=qbn: quantise the teacher's hidden states and observations, extract and minimise
+    the FSM, evaluate it offline (held-out episodes) and online (playing SMAX), and save it."""
     import qbn_fsm as q
 
     if "hidden" not in train:
@@ -503,10 +507,12 @@ def run_qbn_fsm(cfg: FSMDistillationConfiguration, demos: dict, train: dict, val
     action_names = names(demos, "action_names") or [f"action_{a}" for a in range(train["avail"].shape[1])]
     n_actions = len(action_names)
 
+    if cfg.QBN_OBS_INPUT == "features" and not cfg.QBN_MMN:
+        sys.exit("QBN_OBS_INPUT=features requires QBN_MMN=True. Set QBN_OBS_INPUT=raw for the table method.")
     use_q = cfg.QBN_Q_TEMPERATURE > 0
     expert_q = None
     if cfg.QBN_MMN or use_q:
-        # Check the expert can be run in PyTorch before spending time on the QBNs
+        # Verify that the teacher runs in PyTorch before training the QBNs.
         import mmn as m
 
         run_dir = expert_run_dir(cfg)
@@ -523,19 +529,19 @@ def run_qbn_fsm(cfg: FSMDistillationConfiguration, demos: dict, train: dict, val
                      "GREEDY=False, or by a different run?). Re-save greedy demos, or set QBN_MMN=False "
                      "and QBN_Q_TEMPERATURE=0.")
         if use_q:
-            # Q-weighted targets from a frozen copy of the expert, taken before fine-tuning changes it
+            # Q-weighted targets from a frozen copy of the teacher, taken before fine-tuning.
             expert_q = m.ExpertQ(expert, train_seqs)
             expert_q.attach(train_seqs)
             expert_q.attach(val_seqs)
             print(f"Q-weighted loss | temperature {cfg.QBN_Q_TEMPERATURE} x typical Q gap "
                   f"{expert_q.scale:.4f} (median best - second-best legal Q)")
 
-    # 1. Quantised bottleneck networks over the hidden state and the observation
+    # 1. Quantised bottleneck networks for the hidden state and the observation.
     qbn_args = {"width": cfg.QBN_WIDTH, "epochs": cfg.QBN_EPOCHS, "batch_size": cfg.QBN_BATCH_SIZE,
-                "lr": cfg.QBN_LR, "device": device}
-    # The hidden QBN can also be trained to keep the expert's action (QBN_ACTION_WEIGHT > 0), so
-    # memories that lead to different actions get different FSM states; with QBN_Q_TEMPERATURE > 0
-    # only memories whose actions differ by a lot of Q-value must be told apart
+                "lr": cfg.QBN_LR, "device": device, "quantiser": cfg.QBN_QUANTISER}
+    # With QBN_ACTION_WEIGHT > 0 the hidden QBN also learns to predict the teacher's action, so
+    # memories leading to different actions receive different states. With QBN_Q_TEMPERATURE > 0,
+    # only memories whose actions differ substantially in Q-value must be distinguished.
     q_targets = None
     if expert_q is not None and cfg.QBN_ACTION_WEIGHT > 0:
         q_targets = (expert_q.rows(train["hidden"], device), expert_q.rows(val["hidden"], device))
@@ -545,7 +551,11 @@ def run_qbn_fsm(cfg: FSMDistillationConfiguration, demos: dict, train: dict, val
         on_epoch=log_history("hidden_qbn"), q_targets=q_targets, temperature=cfg.QBN_Q_TEMPERATURE,
         **qbn_args
     )
-    obs_qbn, obs_mse, _, _ = q.train_qbn("obs", flat(train["obs"]), flat(val["obs"]),
+    # The observation QBN reconstructs the teacher's features f_t or the raw observation o_t.
+    obs_train, obs_val = flat(train["obs"]), flat(val["obs"])
+    if cfg.QBN_OBS_INPUT == "features":
+        obs_train, obs_val = (feature_rows(expert, x, device) for x in (obs_train, obs_val))
+    obs_qbn, obs_mse, _, _ = q.train_qbn("obs", obs_train, obs_val,
                                          cfg.QBN_OBS_LATENT, bounded_output=False,
                                          on_epoch=log_history("obs_qbn"), **qbn_args)
     qbn_metrics = {"hidden_val_mse": hidden_mse,
@@ -557,16 +567,16 @@ def run_qbn_fsm(cfg: FSMDistillationConfiguration, demos: dict, train: dict, val
         qbn_metrics["q_scale"] = expert_q.scale
 
     if cfg.QBN_MMN:
-        return run_mmn(cfg, m.MMN(expert, hidden_qbn, obs_qbn), train_seqs, val_seqs, val,
+        return run_mmn(cfg, m.MMN(expert, hidden_qbn, obs_qbn, cfg.QBN_OBS_INPUT), train_seqs, val_seqs, val,
                        action_names, qbn_metrics, stem, device,
                        traj_episode=train["episode"][train_seqs["rows"][:, 0]], train=train,
                        expert_q=expert_q)
 
-    # 2. Discrete states (hidden codes) and input symbols (observation codes)
+    # 2. Discrete states (hidden codes) and input symbols (observation codes).
     hidden_dim = flat(train["hidden"]).shape[1]
     start_code = q.encode(hidden_qbn, np.zeros((1, hidden_dim), np.float32), device)
     train_h = q.encode(hidden_qbn, flat(train["hidden"]), device)
-    state_book = q.CodeBook(np.concatenate([start_code, train_h]))  # the expert starts with zero memory
+    state_book = q.CodeBook(np.concatenate([start_code, train_h]))  # the teacher starts with zero memory
     start = state_book.index[start_code[0].tobytes()]
     state_ids, _ = state_book.lookup(train_h)
 
@@ -574,7 +584,7 @@ def run_qbn_fsm(cfg: FSMDistillationConfiguration, demos: dict, train: dict, val
     obs_book = q.CodeBook(train_o)
     obs_ids, _ = obs_book.lookup(train_o)
 
-    # 3. Transitions and per-state actions from the expert's trajectories, then minimisation
+    # 3. Transitions and per-state actions from the teacher's trajectories, then minimisation.
     table, visits, action_counts, determinism = q.build_fsm(
         state_ids, obs_ids, train["acts"], q.trajectories(train), start, len(state_book), n_actions
     )
@@ -606,7 +616,7 @@ def run_qbn_fsm(cfg: FSMDistillationConfiguration, demos: dict, train: dict, val
     )
     print_states(merged_counts, action_names)
 
-    # 4. Offline evaluation on the held-out episodes
+    # 4. Offline evaluation on the held-out episodes.
     val_state_ids, unseen_states = state_book.lookup(q.encode(hidden_qbn, flat(val["hidden"]), device))
     val_o = q.encode(obs_qbn, flat(val["obs"]), device)
     val_obs_ids, unseen_obs = obs_book.lookup(val_o)
@@ -628,7 +638,7 @@ def run_qbn_fsm(cfg: FSMDistillationConfiguration, demos: dict, train: dict, val
         f"| unseen obs {metrics['unseen_obs_rate']:.3f}"
     )
 
-    # 5. Online: the FSM plays SMAX on its own
+    # 5. Online evaluation: the FSM plays SMAX alone.
     if cfg.FSM_EVAL_EPISODES > 0:
         import jax
 
@@ -656,6 +666,8 @@ def run_qbn_fsm(cfg: FSMDistillationConfiguration, demos: dict, train: dict, val
             "hidden_latent": cfg.QBN_HIDDEN_LATENT,
             "obs_latent": cfg.QBN_OBS_LATENT,
             "width": cfg.QBN_WIDTH,
+            "quantiser": cfg.QBN_QUANTISER,
+            "obs_input": cfg.QBN_OBS_INPUT,
             "state_codes": state_book.codes,
             "state_block": block,
             "obs_codes": obs_book.codes,
@@ -668,13 +680,14 @@ def run_qbn_fsm(cfg: FSMDistillationConfiguration, demos: dict, train: dict, val
 def run_mmn(cfg: FSMDistillationConfiguration, mmn, train_seqs: dict, val_seqs: dict, val: dict,
             action_names: list[str], qbn_metrics: dict, stem: Path, device, traj_episode,
             train: dict, expert_q=None):
-    """QBN_MMN: insert the trained QBNs into the expert's GRU (a Moore machine network), optionally
-    fine-tune it (on the demos, then with DAgger), extract and minimise its FSM, evaluate and save
-    it. expert_q (mmn.ExpertQ, QBN_Q_TEMPERATURE > 0): Q-weighted fine-tuning and Q-regret metrics."""
+    """QBN_MMN: insert the trained QBNs into the teacher's GRU (a Moore machine network),
+    optionally fine-tune it (on the demonstrations, then with DAgger), extract and minimise its FSM,
+    and evaluate and save it. expert_q (mmn.ExpertQ, QBN_Q_TEMPERATURE > 0) enables Q-weighted
+    fine-tuning and Q-regret metrics."""
     import mmn as m
     import qbn_fsm as q
 
-    # 2. The MMN, before and after fine-tuning
+    # 2. The MMN, before and after fine-tuning.
     mmn.eval()
     start = m.val_metrics(mmn, val_seqs)
     before = start["val_mmn_accuracy"]
@@ -687,22 +700,22 @@ def run_mmn(cfg: FSMDistillationConfiguration, mmn, train_seqs: dict, val_seqs: 
                    temperature=cfg.QBN_Q_TEMPERATURE, max_grad_norm=cfg.QBN_MAX_GRAD_NORM)
     mmn.eval()
 
-    # 2b. DAgger: the MMN plays, the expert labels what it reaches, and it is fine-tuned on all of it.
-    # The FSM is then extracted from the demos and the DAgger games together.
+    # 2b. DAgger: the MMN plays, the teacher labels the states reached, and the MMN is fine-tuned on
+    # all data. The FSM is then extracted from the demonstrations and the DAgger games.
     runner = None
     if cfg.QBN_DAGGER_ROUNDS > 0:
         runner, train_seqs, traj_episode = run_qbn_dagger(cfg, mmn, train, train_seqs, val_seqs, device,
                                                           expert_q=expert_q)
 
-    # 3. FSM: every state, symbol and transition the MMN visits on the training trajectories
+    # 3. FSM: every state, symbol and transition the MMN visits on the training trajectories.
     fsm = m.extract(mmn, train_seqs, len(action_names))
     RESULTS["discovery"] = discovery_curve(fsm["events"], traj_episode)
     last = RESULTS["discovery"][-1]
     print(f"Discovery | after {last['episodes']} episodes: {last['states']} states, "
           f"{last['symbols']} symbols, {last['transitions']} transitions")
     if cfg.QBN_MINIMISE:
-        # Equivalent states rank the actions the same way (so they act alike under any legal-action
-        # mask) and have equivalent transitions
+        # Equivalent states rank actions identically (so they act alike under any legal-action mask)
+        # and have equivalent transitions.
         _, outputs = np.unique(np.argsort(-fsm["q"], axis=1, kind="stable"), axis=0, return_inverse=True)
         block = q.minimise(fsm["table"], outputs.ravel())
     else:
@@ -720,7 +733,7 @@ def run_mmn(cfg: FSMDistillationConfiguration, mmn, train_seqs: dict, val_seqs: 
           f"| determinism {fsm['determinism']:.3f}")
     print_states(merged_counts, action_names)
 
-    # 4. Offline evaluation on the held-out episodes
+    # 4. Offline evaluation on the held-out episodes.
     policy = m.MMNPolicy(mmn, fsm, block, device)
     metrics = m.evaluate_offline(policy, mmn, val_seqs, val)
     metrics.update({
@@ -738,7 +751,7 @@ def run_mmn(cfg: FSMDistillationConfiguration, mmn, train_seqs: dict, val_seqs: 
           f"| closed-loop accuracy {metrics['closed_loop_accuracy']:.3f} "
           f"| table misses {metrics['table_miss_rate']:.3f}")
 
-    # 5. Online: the FSM plays SMAX on its own
+    # 5. Online evaluation: the FSM plays SMAX alone.
     if cfg.FSM_EVAL_EPISODES > 0:
         import jax
 
@@ -759,10 +772,12 @@ def run_mmn(cfg: FSMDistillationConfiguration, mmn, train_seqs: dict, val_seqs: 
              fsm["obs_codes"], metrics, rankings=rankings)
     th.save(
         {
-            "mmn": mmn.state_dict(),  # expert (fine-tuned) + both QBNs
+            "mmn": mmn.state_dict(),  # teacher (fine-tuned) and both QBNs
             "hidden_latent": cfg.QBN_HIDDEN_LATENT,
             "obs_latent": cfg.QBN_OBS_LATENT,
             "width": cfg.QBN_WIDTH,
+            "quantiser": cfg.QBN_QUANTISER,
+            "obs_input": cfg.QBN_OBS_INPUT,
             "state_codes": fsm["state_codes"],
             "state_block": block,
             "obs_codes": fsm["obs_codes"],
@@ -777,24 +792,25 @@ DAGGER_KEYS = ("obs", "avail", "acts", "episode", "agent", "step")
 
 def run_qbn_dagger(cfg: FSMDistillationConfiguration, mmn, train: dict, train_seqs: dict,
                    val_seqs: dict, device, expert_q=None):
-    """QBN_DAGGER_ROUNDS > 0: DAgger with the MMN as the student. With expert_q (QBN_Q_TEMPERATURE
-    > 0) the new games also get the original expert's Q-values, for the Q-weighted loss.
+    """QBN_DAGGER_ROUNDS > 0: DAgger with the MMN as the student. With expert_q
+    (QBN_Q_TEMPERATURE > 0), the new games also receive the original teacher's Q-values for the
+    Q-weighted loss.
 
-    Each round the MMN plays QBN_DAGGER_EPISODES_PER_ROUND games, each unit following the expert
-    with probability beta (falling to 0 over QBN_DAGGER_BETA_RAMPDOWN rounds) and the MMN
-    otherwise. The expert runs alongside and labels every step with what it would have done. The
-    games are added to the demos as whole per-unit trajectories (the MMN has memory), and the MMN
-    is fine-tuned on everything so far for QBN_DAGGER_EPOCHS_PER_ROUND epochs.
+    Each round the MMN plays QBN_DAGGER_EPISODES_PER_ROUND games; each unit follows the teacher with
+    probability beta (decreasing to 0 over QBN_DAGGER_BETA_RAMPDOWN rounds) and the MMN otherwise.
+    The teacher runs alongside and labels every step. The games are added to the demonstrations as
+    complete per-unit trajectories (the MMN has memory), and the MMN is fine-tuned on all data for
+    QBN_DAGGER_EPOCHS_PER_ROUND epochs.
 
-    Records one row per round in RESULTS["qbn_dagger"] (round 0 = before DAgger).
+    Records one row per round in RESULTS["qbn_dagger"] (round 0 is before DAgger).
 
-    With QBN_DAGGER_KEEP_BEST (and QBN_DAGGER_EVAL_EPISODES > 0), the MMN of the round with the
-    highest alone win rate (ties: the lower validation Q regret, else accuracy) is restored at
-    the end, so the FSM is extracted from it rather than from whatever the last round left.
-    The round is recorded in RESULTS["final"]["qbn_dagger_best_round"].
+    With QBN_DAGGER_KEEP_BEST (and QBN_DAGGER_EVAL_EPISODES > 0), the MMN from the round with the
+    highest solo win rate (ties: lower validation Q regret, otherwise accuracy) is restored at the
+    end, and the FSM is extracted from it. The round is recorded in
+    RESULTS["final"]["qbn_dagger_best_round"].
 
     Returns:
-        tuple: (runner, aggregated training sequences, the episode of each of their trajectories).
+        tuple: (runner, aggregated training sequences, the episode of each trajectory).
     """
     import jax
     import mmn as m
@@ -806,7 +822,7 @@ def run_qbn_dagger(cfg: FSMDistillationConfiguration, mmn, train: dict, train_se
     else:
         beta_schedule = lambda _: 0.0  # the MMN acts from the first round
 
-    # The same games every round for the alone win rate, so rounds differ only by the MMN
+    # The same games every round for the solo win rate, so rounds differ only in the MMN.
     eval_keys = jax.random.split(jax.random.PRNGKey(cfg.SEED + 1), max(cfg.QBN_DAGGER_EVAL_EPISODES, 1))
 
     def alone_win_rate():
@@ -815,7 +831,7 @@ def run_qbn_dagger(cfg: FSMDistillationConfiguration, mmn, train: dict, train_se
         return play_episodes(run_episode, eval_keys, student, beta=0.0)[1]
 
     data = {k: train[k] for k in DAGGER_KEYS}
-    next_episode = int(data["episode"].max()) + 1_000_000  # DAgger games get their own episode ids
+    next_episode = int(data["episode"].max()) + 1_000_000  # DAgger games receive their own episode IDs.
     first = {"round": 0, "beta": None, "rows": int(len(data["acts"])), "new_rows": 0,
              **m.val_metrics(mmn, val_seqs), "alone_win_rate": alone_win_rate()}
     RESULTS["qbn_dagger"] = [first]
@@ -825,10 +841,10 @@ def run_qbn_dagger(cfg: FSMDistillationConfiguration, mmn, train: dict, train_se
     best = {"score": None, "round": 0, "weights": None}
 
     def consider(row: dict):
-        """Remember the MMN's weights if this round beats the best so far."""
+        """Store the MMN's weights if this round improves on the best so far."""
         if not keep_best:
             return
-        # Higher win rate first; then lower Q regret (or higher accuracy without expert Q-values)
+        # Higher win rate first; then lower Q regret (or higher accuracy without teacher Q-values).
         tiebreak = -row["val_q_regret"] if "val_q_regret" in row else row.get("val_mmn_accuracy", 0.0)
         score = (row["alone_win_rate"], tiebreak)
         if best["score"] is None or score > best["score"]:
@@ -839,8 +855,8 @@ def run_qbn_dagger(cfg: FSMDistillationConfiguration, mmn, train: dict, train_se
     print(f"QBN DAgger round 0 | val MMN accuracy {first['val_mmn_accuracy']:.3f}"
           + (f" | alone win_rate {first['alone_win_rate']:.3f}" if first["alone_win_rate"] is not None else ""))
 
-    # One optimiser for all rounds: a new Adam each round moves nearly every weight by about the
-    # learning rate in its first steps, which is what made rounds swing (and once diverge to NaN)
+    # One optimiser for all rounds: a fresh Adam optimiser moves nearly every weight by about the
+    # learning rate in its first steps, which caused large swings between rounds.
     dagger_lr = cfg.QBN_DAGGER_LR or cfg.QBN_FINETUNE_LR
     optimiser = th.optim.Adam(mmn.parameters(), lr=dagger_lr)
 
@@ -850,12 +866,12 @@ def run_qbn_dagger(cfg: FSMDistillationConfiguration, mmn, train: dict, train_se
         key, *keys = jax.random.split(key, cfg.QBN_DAGGER_EPISODES_PER_ROUND + 1)
         episodes, rollout_win_rate = play_episodes(run_episode, keys, student, beta)
 
-        # The new games as per-unit trajectories, labelled by the expert
+        # The new games as per-unit trajectories, labelled by the teacher.
         for d in episodes:
             d["episode"] = np.full(len(d["acts"]), next_episode)
             next_episode += 1
         new = {k: np.concatenate([d[k] for d in episodes]) for k in DAGGER_KEYS}
-        # Judged before training on them: does the MMN act like the expert where it now goes?
+        # Measured before training: agreement with the teacher on the states the MMN now visits.
         new_seqs = m.sequences(new, device)
         if expert_q is not None:
             expert_q.attach(new_seqs)
@@ -902,16 +918,16 @@ def run_qbn_dagger(cfg: FSMDistillationConfiguration, mmn, train: dict, train_se
 
 
 def discovery_curve(events: np.ndarray, traj_episode: np.ndarray) -> list[dict]:
-    """How many distinct states, symbols and transitions the training episodes reveal.
+    """Count the distinct states, symbols and transitions revealed by the training episodes.
 
     Args:
         events: (N, 4) rows of (trajectory, state, symbol, next state) in visit order.
-        traj_episode: the episode each trajectory belongs to.
+        traj_episode: the episode of each trajectory.
 
     Returns:
-        One entry per episode (in episode order) with the cumulative counts after it. A curve that
-        flattens means the demos cover the machine; one still climbing means more episodes would
-        keep adding states.
+        One entry per episode, in order, with the cumulative counts. A flattening curve indicates
+        that the demonstrations cover the machine; a rising curve indicates that more episodes
+        would reveal more states.
     """
     ep = traj_episode[events[:, 0]]
     _, rank = np.unique(ep, return_inverse=True)
@@ -924,7 +940,7 @@ def discovery_curve(events: np.ndarray, traj_episode: np.ndarray) -> list[dict]:
     ranks = {"states": np.concatenate([rank, rank]), "symbols": rank, "transitions": rank}
     out = {"episodes": np.arange(1, n_ep + 1)}
     for name, values in cols.items():
-        # episode rank in which each distinct value first appears
+        # episode rank at which each distinct value first appears
         order = np.argsort(ranks[name], kind="stable")
         _, first = np.unique(values[order], return_index=True)
         out[name] = np.cumsum(np.bincount(ranks[name][order][first], minlength=n_ep))
@@ -933,7 +949,7 @@ def discovery_curve(events: np.ndarray, traj_episode: np.ndarray) -> list[dict]:
 
 
 def print_states(action_counts: np.ndarray, action_names: list[str], top: int = 15):
-    """The most visited states and their most frequent actions."""
+    """Print the most visited states and their most frequent actions."""
     for s in np.argsort(-action_counts.sum(axis=1))[:top]:
         visits = action_counts[s].sum()
         if visits == 0:
@@ -949,8 +965,8 @@ def print_states(action_counts: np.ndarray, action_names: list[str], top: int = 
 def save_fsm(cfg, stem: Path, start: int, table: dict, visits: dict, action_counts: np.ndarray,
              action_names: list[str], obs_codes: np.ndarray, metrics: dict,
              rankings: list[list[str]] | None = None):
-    """Save the machine as readable JSON: <stem>_fsm.json. rankings (QBN_MMN): each state's
-    actions best first; the state takes the first legal one."""
+    """Save the machine as JSON to <stem>_fsm.json. rankings (QBN_MMN): each state's actions,
+    best first; the state takes the first legal one."""
     import qbn_fsm as q
 
     states = []
@@ -984,8 +1000,8 @@ def save_fsm(cfg, stem: Path, start: int, table: dict, visits: dict, action_coun
 
 
 def run_fsm_distillation(expert_run: Path | str | None = None):
-    """Distil the expert run (expert_run, else EXPERT_RUN in .fsm_env, else the newest blue run
-    with weights and demos) into the student chosen by METHOD."""
+    """Distil the teacher run (expert_run, otherwise EXPERT_RUN in .fsm_env, otherwise the newest
+    blue run with weights and demonstrations) into the student selected by METHOD."""
     cfg = resolve_expert(fsm_distill_config, expert_run)
     print(f"Method: {cfg.METHOD}, expert: {cfg.ALG} on {cfg.MAP_NAME} ({cfg.EXPERT_RUN})")
     th.manual_seed(cfg.SEED)
@@ -993,13 +1009,13 @@ def run_fsm_distillation(expert_run: Path | str | None = None):
     demos = load_demos(cfg)
     train_demos, val_demos = split_demos(demos, cfg.VAL_FRACTION, np.random.default_rng(cfg.SEED))
 
-    # Save into the expert's run (<run>/students/), next to the demos and expert it came from.
-    # Each distillation gets its own <kind>/<timestamp>[_<STUDENT_LABEL>]/ folder (kind from the
-    # settings, e.g. qbn-h5o4), so none overwrites another.
+    # Save in the teacher's run (<run>/students/), alongside its demonstrations. Each distillation
+    # has its own <kind>/<timestamp>[_<STUDENT_LABEL>]/ folder (kind derived from the settings,
+    # e.g. qbn-h5o4), so none is overwritten.
     student_dir = run_dirs.create_student_directory(expert_run_dir(cfg), cfg.model_dump(), cfg.STUDENT_LABEL)
     stem = student_dir / f"{cfg.METHOD}_{cfg.ALG}_{cfg.MAP_NAME}"
     print(f"Saving the student to {student_dir}")
-    # Metrics are written after every epoch / round from here on, and once more at the end
+    # Metrics are written after every epoch or round, and once more at the end.
     METRICS_FILE.update(path=stem.with_name(f"{stem.name}_metrics.json"), cfg=cfg)
     RESULTS["final"]["status"] = "running"
     save_metrics()
@@ -1014,7 +1030,7 @@ def run_fsm_distillation(expert_run: Path | str | None = None):
             if cfg.METHOD == "dagger":
                 run_dagger(cfg, student, train_demos, val_demos, stem)
             elif cfg.BC_EVAL_EPISODES > 0:
-                # BC itself is offline; this plays the finished student in SMAX for its win rate
+                # BC is offline; this plays the finished student in SMAX to measure its win rate.
                 evaluate_alone(cfg, student, val_demos, stem, cfg.BC_EVAL_EPISODES)
             else:
                 RESULTS["final"].update(evaluate_agreement(student.predict, val_demos))

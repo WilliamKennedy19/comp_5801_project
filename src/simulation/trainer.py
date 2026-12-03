@@ -11,26 +11,26 @@ from simulation.utils import LEARNING_MODULES, PARAM_GETTERS, log_metrics, save_
 
 
 class Trainer:
-    """Trains the learning team's policy (simulation.learner: blue, or red with TRAIN_TEAM=red_team)
-    with the algorithm in its configuration.
+    """Trains the learning team (simulation.learner: blue, or red with TRAIN_TEAM=red_team) with its
+    configured algorithm.
 
-    The JaxMARL trainers build and jit their own training loop, so this only needs the
-    simulation for its environment, seed and settings (simulation.make_env(),
-    simulation.train_config()) and for which algorithm to run (simulation.learner.model_config.ALG).
+    The JaxMARL trainers build and compile their own training loop; this class supplies the
+    environment, seed and settings (simulation.make_env(), simulation.train_config()) and selects
+    the algorithm (simulation.learner.model_config.ALG).
     """
 
     def __init__(self, simulation):
         self.simulation = simulation
 
     def train(self) -> tuple[dict, list[dict]]:
-        """Train the learner with its ALG against the other team (the heuristic red team, or the blue
-        FSM), printing win_rate per update.
+        """Train the learner against the opposing team (the heuristic red team or the blue FSM),
+        printing win_rate after each update.
 
-        win_rate is IPPO's training win rate, or for the Q-learning algorithms their greedy test win
-        rate (refreshed every TEST_INTERVAL); train_win_rate is the win rate while exploring.
+        win_rate is the training win rate for IPPO and the greedy test win rate (updated every
+        TEST_INTERVAL) for the Q-learning algorithms; train_win_rate is the win rate with exploration.
 
         Returns:
-            tuple: (trained agent network params, list of per-update metrics).
+            tuple: (trained agent network parameters, list of per-update metrics).
         """
         alg = self.simulation.learner.model_config.ALG
         cfg = self.simulation.train_config()
@@ -39,9 +39,9 @@ class Trainer:
         def capture(metrics: dict, **kwargs):  # PQN-VDN also passes step=
             log_metrics(history, metrics)
 
-        # Every trainer sends its per-update metrics to wandb.log from inside the jitted loop (the
-        # Q-learning ones only when WANDB_MODE isn't "disabled" or WANDB_ONLINE_REPORT is set);
-        # enable that path and capture the metrics here instead
+        # The trainers report per-update metrics through wandb.log from inside the compiled loop
+        # (the Q-learning trainers only if WANDB_MODE is not "disabled" or WANDB_ONLINE_REPORT is
+        # set). Enable that path and redirect wandb.log to capture the metrics locally.
         train_cfg = {**cfg, "WANDB_MODE": "capture", "WANDB_ONLINE_REPORT": True}
         wandb_log = wandb.log
         wandb.log = capture
@@ -50,8 +50,8 @@ class Trainer:
                 train_fn = make_train(train_cfg)
             else:
                 env = self.simulation.make_env(train=True)
-                # Against the blue FSM, wins come from the units left alive, since approach
-                # shaping changes the rewards SMAXLogWrapper would infer them from
+                # Against the blue FSM, wins are determined from surviving units, because approach
+                # shaping alters the rewards from which SMAXLogWrapper infers them.
                 env = RedWinLogWrapper(env) if isinstance(env, FSMAllySMAX) else SMAXLogWrapper(env)
                 train_fn = LEARNING_MODULES[alg].make_train(train_cfg, env)
             output = jax.jit(train_fn)(jax.random.PRNGKey(cfg["SEED"]))
@@ -63,10 +63,10 @@ class Trainer:
         return PARAM_GETTERS[alg](output["runner_state"]), history
 
     def train_and_save(self, run_dir: Path) -> tuple[dict, float]:
-        """Train, saving the params and per-update metrics in run_dir/train.
+        """Train and save the parameters and per-update metrics in run_dir/train.
 
         Returns:
-            tuple: (trained agent network params, final win rate).
+            tuple: (trained agent network parameters, final win rate).
         """
         cfg = self.simulation.train_config()
         print(f"Training {cfg['ALG'].upper()} on {cfg['MAP_NAME']} for {cfg['TOTAL_TIMESTEPS']} steps...")

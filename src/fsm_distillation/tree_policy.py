@@ -1,9 +1,9 @@
-"""Route 3: a decision-tree student, trained by the same DAgger loop as the network student.
+"""Decision-tree student, trained with the same DAgger loop as the network student.
 
-This is VIPER (Bastani, Pu & Solar-Lezama, 2018) without its Q-value sample weighting: DAgger
-with a decision tree as the student. The tree maps the current observation to an action through
-readable threshold rules (e.g. "enemy2_health <= 0.31"). It has no memory, so as an FSM it is a
-single-state machine; its value is that the rules can be read.
+This corresponds to VIPER (Bastani, Pu & Solar-Lezama, 2018) without Q-value sample weighting.
+The tree maps the current observation to an action through threshold rules
+(e.g. "enemy2_health <= 0.31"). It has no memory, so it is equivalent to a single-state machine;
+its advantage is that the rules are human-readable.
 """
 
 import pickle
@@ -14,7 +14,7 @@ from sklearn.tree import DecisionTreeClassifier, export_text
 
 
 class TreeStudent:
-    """DecisionTreeClassifier over observations, acting greedily among the legal actions."""
+    """Decision tree over observations that selects the most frequent legal action in each leaf."""
 
     def __init__(
         self,
@@ -35,7 +35,7 @@ class TreeStudent:
         self.prior = np.zeros(n_actions)
 
     def fit(self, data: dict):
-        """Refit from scratch on all rows so far (trees can't be trained incrementally)."""
+        """Refit on all rows collected so far (trees cannot be trained incrementally)."""
         self.tree = DecisionTreeClassifier(
             max_depth=self.max_depth,
             min_samples_leaf=self.min_samples_leaf,
@@ -45,10 +45,10 @@ class TreeStudent:
         self.prior = counts / counts.sum()
 
     def action_scores(self, obs: np.ndarray) -> np.ndarray:
-        """Leaf action frequencies per row, over all n_actions (actions never seen score 0)."""
+        """Return each row's leaf action frequencies over all n_actions (unseen actions score 0)."""
         scores = np.zeros((len(obs), self.n_actions))
         scores[:, self.tree.classes_] = self.tree.predict_proba(obs.reshape(len(obs), -1))
-        # Breaks ties (e.g. between legal actions the leaf never saw) towards the expert's common actions
+        # Break ties (e.g. between legal actions absent from the leaf) towards the teacher's common actions.
         return scores + 1e-6 * self.prior
 
     def predict(self, obs: np.ndarray, avail: np.ndarray | None = None) -> np.ndarray:
@@ -58,8 +58,8 @@ class TreeStudent:
         return scores.argmax(axis=-1)
 
     def __call__(self, obs_batch: np.ndarray, avail_batch: np.ndarray) -> np.ndarray:
-        """Student interface used by Simulation's episode runner. Keeps each unit's leaf in
-        self.state, so replays can show which rule fired."""
+        """Student interface used by the episode runner. Stores each unit's leaf in self.state so
+        that replays can show which rule was applied."""
         self.state = self.tree.apply(obs_batch.reshape(len(obs_batch), -1))
         return self.predict(obs_batch, avail_batch).astype(np.int32)
 

@@ -1,7 +1,7 @@
-"""Output folders: where every run, evaluation and student is saved, and how they are named.
+"""Output folder layout: where runs, evaluations and students are saved, and how they are named.
 
     output/<MAP>/
-        blue/<ALG>/<run>/                       a teacher: blue trained against the heuristic red team
+        blue/<ALG>/<run>/                       teacher: blue trained against the heuristic red team
         red/<ALG>/vs-<opponent>/<run>/          red trained against a blue FSM, e.g. vs-blue-qmix-fsm-h5o4
 
     <run>/
@@ -9,27 +9,27 @@
         train/                   simulation.py (TRAIN=True)
             weights.safetensors  the agent network
             metrics.csv          per-update training metrics
-        eval/                    simulation.py (EVALUATE=True) against the run's own opponent: the
-                                 heuristic for blue, the FSM it trained against for red
+        eval/                    simulation.py (EVALUATE=True), against the run's own opponent
+                                 (blue: the heuristic; red: the FSM it trained against)
             summary.json         win rate, returns, episode lengths
-            demos.npz            demonstrations (a teacher's are what distillation learns from)
-            expert_ep<i>.json    replays for the visualizer
-        eval_vs_<opponent>/      the same against another opponent, e.g. eval_vs_blue-qmix (red
-                                 against a blue network) or eval_vs_red-vdn (blue against a red one)
-        students/                fsm_distillation.py (teachers only), never overwritten
-            <kind>/<student>/    kind from the student's settings: qbn-h5o4 (QBN_HIDDEN_LATENT=5,
+            demos.npz            demonstrations (used by distillation for teachers)
+            expert_ep<i>.json    replays for the viewer
+        eval_vs_<opponent>/      as eval/, against another opponent, e.g. eval_vs_blue-qmix (red
+                                 against a blue network) or eval_vs_red-vdn (blue against a red network)
+        students/                fsm_distillation.py (teachers only); never overwritten
+            <kind>/<student>/    kind derived from the settings: qbn-h5o4 (QBN_HIDDEN_LATENT=5,
                                  QBN_OBS_LATENT=4), tree-d40 (TREE_MAX_DEPTH=40), bc, dagger
-                <METHOD>_<ALG>_<MAP>_metrics.json      settings, per-epoch / per-round / final metrics
+                <METHOD>_<ALG>_<MAP>_metrics.json      settings and per-epoch, per-round and final metrics
                 <METHOD>_<ALG>_<MAP>.zip               network student (bc, dagger)
                 <METHOD>_<ALG>_<MAP>.pkl, _rules.txt   decision tree (tree)
                 <METHOD>_<ALG>_<MAP>_fsm.json, _qbn.pt finite-state machine (qbn)
                 <METHOD>_ep<i>.json                    replays of the student playing alone
 
-<run> and <student> are "<YYYY-MM-DD>_<HHMMSS>" plus "_<label>" when RUN_LABEL / STUDENT_LABEL is
-set, so they sort by time. Everything else in a path is derived from the settings, so a path always
-says who learned, with what, and against what.
+<run> and <student> are "<YYYY-MM-DD>_<HHMMSS>", followed by "_<label>" when RUN_LABEL or
+STUDENT_LABEL is set, so they sort chronologically. All other path components are derived from the
+settings, so a path identifies the learner, its algorithm and its opponent.
 
-Only the standard library is used, so any stage can import this without JAX or PyTorch.
+Uses only the standard library, so any stage can import it without JAX or PyTorch.
 """
 
 import json
@@ -50,7 +50,7 @@ TRAIN_METRICS = "train/metrics.csv"
 DEMOS = "eval/demos.npz"
 STUDENTS = "students"
 
-# Where weights lived before run folders; imported into a run on first use
+# Location of weights saved before run folders existed; imported into a run on first use.
 LEGACY_MODELS_DIR = SRC_DIR / "blue_team_policy" / "results" / "models"
 
 STAMP_FORMAT = "%Y-%m-%d_%H%M%S"
@@ -62,7 +62,7 @@ STAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{6}(_.+)?$")
 # ---------------------------------------------------------------------------
 
 def team_name(team: str) -> str:
-    """"blue" / "red" from "blue_team" / "red_team" (or already short)."""
+    """Return "blue" or "red" for "blue_team" or "red_team" (short names are accepted)."""
     name = team.removesuffix("_team")
     if name not in TEAMS:
         raise ValueError(f"Unknown team {team!r}; expected one of {TEAMS}")
@@ -70,20 +70,20 @@ def team_name(team: str) -> str:
 
 
 def clean_label(label: str | None) -> str:
-    """label made filename-safe ("" if none)."""
+    """Return label with characters unsafe for file names replaced ("" if None)."""
     return re.sub(r"[^A-Za-z0-9.-]+", "-", label or "").strip("-")
 
 
 def timestamped(label: str | None = "", when: datetime | None = None) -> str:
-    """"<YYYY-MM-DD>_<HHMMSS>" plus "_<label>" when a label is given."""
+    """Return "<YYYY-MM-DD>_<HHMMSS>", followed by "_<label>" when a label is given."""
     name = (when or datetime.now()).strftime(STAMP_FORMAT)
     label = clean_label(label)
     return f"{name}_{label}" if label else name
 
 
 def student_kind(settings: dict) -> str:
-    """The student's folder from its .fsm_env settings: qbn-h<HIDDEN>o<OBS>, tree-d<DEPTH> (tree
-    for unlimited depth), or the METHOD itself (bc, dagger)."""
+    """Return the student kind derived from its .fsm_env settings: qbn-h<HIDDEN>o<OBS>,
+    tree-d<DEPTH> (tree for unlimited depth), or the METHOD (bc, dagger)."""
     method = settings["METHOD"]
     if method == "qbn":
         return f"qbn-h{settings['QBN_HIDDEN_LATENT']}o{settings['QBN_OBS_LATENT']}"
@@ -94,12 +94,12 @@ def student_kind(settings: dict) -> str:
 
 
 def network_opponent(team: str, alg: str) -> str:
-    """A trained network as an opponent: blue-qmix, red-vdn."""
+    """Return the opponent name of a trained network, e.g. blue-qmix or red-vdn."""
     return f"{team_name(team)}-{alg}"
 
 
 def fsm_opponent(student_dir: Path) -> str:
-    """An extracted FSM as an opponent, from its student folder: blue-qmix-fsm-h5o4."""
+    """Return the opponent name of an extracted FSM from its student folder, e.g. blue-qmix-fsm-h5o4."""
     where = parse_path(student_dir)
     if not where or where.get("kind") is None:
         raise ValueError(f"{student_dir} is not a student folder output/<MAP>/blue/<ALG>/<run>/students/<kind>/<student>")
@@ -107,7 +107,7 @@ def fsm_opponent(student_dir: Path) -> str:
 
 
 def eval_folder(opponent: str | None = None) -> str:
-    """eval against the run's own opponent, eval_vs_<opponent> against another."""
+    """Return "eval" for the run's own opponent, or "eval_vs_<opponent>" for another opponent."""
     return f"eval_vs_{opponent}" if opponent else "eval"
 
 
@@ -116,15 +116,15 @@ def eval_folder(opponent: str | None = None) -> str:
 # ---------------------------------------------------------------------------
 
 def alg_dir(map_name: str, team: str, alg: str, opponent: str | None = None) -> Path:
-    """output/<map>/blue/<alg>, or output/<map>/red/<alg>/vs-<opponent> (red/<alg> without one)."""
+    """Return output/<map>/blue/<alg>, or output/<map>/red/<alg>/vs-<opponent> (red/<alg> if none)."""
     path = OUTPUT_DIR / map_name / team_name(team) / alg
     return path / f"vs-{opponent}" if opponent else path
 
 
 def create_run_directory(map_name: str, team: str, alg: str, label: str = "",
                          opponent: str | None = None) -> Path:
-    """Create a new run folder (see alg_dir) with its train/eval/students folders. A red run needs
-    its opponent (fsm_opponent)."""
+    """Create a run folder (see alg_dir) with train/, eval/ and students/. Red runs require an
+    opponent (see fsm_opponent)."""
     red = team_name(team) == "red"
     if red and not opponent:
         raise ValueError("A red run is filed under the opponent it trains against; pass opponent")
@@ -147,7 +147,7 @@ def is_run_dir(path: Path) -> bool:
 
 
 def iter_runs(team: str | None = None, map_name: str | None = None, alg: str | None = None) -> list[Path]:
-    """Every run folder, optionally only one team / map / algorithm, oldest first."""
+    """Return all run folders, optionally filtered by team, map and algorithm, oldest first."""
     teams = [team_name(team)] if team else list(TEAMS)
     maps = [OUTPUT_DIR / map_name] if map_name else sorted(p for p in OUTPUT_DIR.glob("*") if p.is_dir())
     runs = []
@@ -161,15 +161,16 @@ def iter_runs(team: str | None = None, map_name: str | None = None, alg: str | N
 
 
 def iter_students(run_dir: Path) -> list[Path]:
-    """The student folders of a teacher run, students/<kind>/<student>, oldest first."""
+    """Return a teacher run's student folders (students/<kind>/<student>), oldest first."""
     found = [p for p in (run_dir / STUDENTS).glob("*/*") if p.is_dir() and STAMP_RE.match(p.name)]
     return sorted(found, key=lambda p: p.name)
 
 
 def find_run(map_name: str, team: str, alg: str, run_id: str | None = None,
-             require: str = WEIGHTS) -> Path | None:
-    """The run folder to use: run_id if given (it must exist; for red, under any opponent), else
-    the newest run containing `require` (by default, trained weights). None if there is none."""
+             require: str = WEIGHTS, opponent: str | None = None) -> Path | None:
+    """Return the run folder run_id (which must exist; red runs are searched under all opponents),
+    or else the newest run containing `require` (default: trained weights), restricted for red to
+    runs against `opponent` when given. Returns None if no run matches."""
     runs = iter_runs(team, map_name, alg)
     if run_id:
         matches = [p for p in runs if p.name == run_id]
@@ -178,23 +179,28 @@ def find_run(map_name: str, team: str, alg: str, run_id: str | None = None,
         if len(matches) > 1:
             raise FileNotFoundError(f"Run {run_id} is in more than one folder: {[display_path(p) for p in matches]}")
         return matches[0]
-    runs = [p for p in runs if (p / require).exists()]
+    runs = [p for p in runs if (p / require).exists()
+            and (opponent is None or team_name(team) != "red" or p.parent.name == f"vs-{opponent}")]
     return runs[-1] if runs else None
 
 
 def newest_expert_run(require: tuple[str, ...] = (WEIGHTS, DEMOS)) -> Path | None:
-    """The newest teacher (blue run, any map and algorithm) containing every file in `require`."""
+    """Return the newest teacher (blue run, any map or algorithm) containing every file in `require`."""
     runs = [p for p in iter_runs("blue") if all((p / f).exists() for f in require)]
     return max(runs, key=lambda p: p.name) if runs else None
 
 
 def parse_path(path: str | Path) -> dict:
-    """What a path inside output/ is: map, team, alg, opponent (red), run, kind and student (for
-    paths inside a student folder). Keys that don't apply are None; {} outside output/."""
+    """Parse a path inside output/ into map, team, alg, opponent (red), run, kind and student (for
+    paths in a student folder). Inapplicable keys are None; returns {} outside output/."""
+    p = resolve_run_path(path)
     try:
-        parts = resolve_run_path(path).relative_to(OUTPUT_DIR).parts
+        parts = p.relative_to(OUTPUT_DIR).parts
     except ValueError:
-        return {}
+        try:  # path reached through a symlink: compare resolved paths
+            parts = p.resolve().relative_to(OUTPUT_DIR.resolve()).parts
+        except ValueError:
+            return {}
     if len(parts) < 3 or parts[1] not in TEAMS:
         return {}
     out = dict.fromkeys(("map", "team", "alg", "opponent", "run", "kind", "student"))
@@ -210,7 +216,7 @@ def parse_path(path: str | Path) -> dict:
 
 
 def run_dir_of(path: str | Path) -> Path | None:
-    """The run folder that path is in (or is)."""
+    """Return the run folder containing path (or path itself)."""
     p = resolve_run_path(path)
     for candidate in [p, *p.parents]:
         if is_run_dir(candidate):
@@ -221,7 +227,7 @@ def run_dir_of(path: str | Path) -> Path | None:
 
 
 def student_dir_of(path: str | Path) -> Path | None:
-    """The student folder that path is in (or is): <run>/students/<kind>/<student>."""
+    """Return the student folder (<run>/students/<kind>/<student>) containing path, or path itself."""
     p = resolve_run_path(path)
     for candidate in [p, *p.parents]:
         if candidate.parent.parent.name == STUDENTS and STAMP_RE.match(candidate.name):
@@ -232,9 +238,9 @@ def student_dir_of(path: str | Path) -> Path | None:
 
 
 def resolve_run_path(path: str | Path) -> Path:
-    """A path given as absolute, or relative to src/ (output/...) or to rl_fsm/ (src/output/...),
-    whichever exists; relative to src/ if none does."""
-    # abspath, not resolve(): normalises without following symlinks, so a linked folder keeps its place
+    """Resolve a path that is absolute or relative to src/ (output/...) or rl_fsm/ (src/output/...),
+    whichever exists; otherwise relative to src/."""
+    # abspath rather than resolve(): normalise without following symlinks.
     path = Path(path).expanduser()
     if path.is_absolute():
         return Path(os.path.abspath(path))
@@ -245,7 +251,7 @@ def resolve_run_path(path: str | Path) -> Path:
 
 
 def display_path(path: Path) -> str:
-    """path relative to src/ when inside it, else absolute."""
+    """Return path relative to src/ if it is inside src/, otherwise absolute."""
     try:
         return str(Path(path).relative_to(SRC_DIR))
     except ValueError:
@@ -253,7 +259,7 @@ def display_path(path: Path) -> str:
 
 
 def import_legacy_run(map_name: str, alg: str) -> Path | None:
-    """Copy results/models/<alg>_<map>.safetensors (+ metrics) into a new blue run labelled "imported".
+    """Copy results/models/<alg>_<map>.safetensors (and metrics) into a new blue run labelled "imported".
 
     Returns the new run folder, or None if there are no legacy weights.
     """
@@ -299,7 +305,7 @@ def now() -> str:
 
 
 def jaxmarl_commit() -> str | None:
-    """Commit of the vendored JaxMARL, recorded so runs can be reproduced."""
+    """Return the commit of the vendored JaxMARL, recorded for reproducibility."""
     try:
         return subprocess.run(
             ["git", "-C", str(SRC_DIR.parents[1] / "JaxMARL"), "rev-parse", "--short", "HEAD"],

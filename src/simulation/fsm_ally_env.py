@@ -1,21 +1,20 @@
-"""SMAX with the blue team played by an extracted FSM, so the red team can be trained against it.
+"""SMAX with the blue team controlled by an extracted FSM, for training the red team against it.
 
-The blue team (SMAX's "ally" units) is controlled by a finite-state machine extracted with
-METHOD=qbn and QBN_MMN=True (fsm_distillation/mmn.py). The red team (SMAX's "enemy" units) is
-exposed as the env's agents, so JaxMARL's trainers learn the red policy exactly as they learn blue
-against the heuristic.
+The blue team (SMAX allies) is controlled by a finite-state machine extracted with METHOD=qbn and
+QBN_MMN=True (fsm_distillation/mmn.py). The red team (SMAX enemies) is exposed as the environment's
+agents, so JaxMARL's trainers learn red exactly as they learn blue against the heuristic.
 
-The FSM is run as its Moore machine network (MMN), ported to JAX so it can sit inside the jitted
-training loop. That is the same machine as the extracted table: the table only lists the
-transitions the MMN made on the training data, and MMNPolicy computes any missing one with the MMN.
-Each step, per blue unit:
+The FSM runs as its Moore machine network (MMN), ported to JAX so that it can be part of the
+compiled training loop. This is the same machine as the extracted table, which only lists the
+transitions observed on the training data (MMNPolicy computes missing ones with the MMN).
+Each step, for each blue unit:
 
     symbol = obs QBN encoder(obs)                 next state = hidden QBN encoder(GRU(h, ô))
     h      = hidden QBN decoder(current state)    action     = best legal action of the expert's
     ô      = obs QBN decoder(symbol)                           Q head on hidden decoder(next state)
 
-Blue must stay SMAX's ally side, the side the FSM was trained on: SMAX gives the second team its
-own observation order but does not mirror movement, so the FSM would walk the wrong way as red.
+Blue must remain SMAX's ally side, on which the FSM was trained: SMAX gives the second team its own
+observation order but does not mirror movement, so the FSM would move in the wrong directions as red.
 """
 
 from functools import partial
@@ -32,8 +31,8 @@ import run_dirs
 
 
 def find_fsm_file(path: str | Path) -> Path:
-    """The _qbn.pt file of an extracted FSM. path may be the file or its student folder, absolute or
-    relative to src/ or rl_fsm/ (e.g. output/3m/blue/vdn/<run>/students/qbn-h5o4/<student>)."""
+    """Return the _qbn.pt file of an extracted FSM. path is the file or its student folder, absolute
+    or relative to src/ or rl_fsm/ (e.g. output/3m/blue/vdn/<run>/students/qbn-h5o4/<student>)."""
     p = run_dirs.resolve_run_path(path)
     if p.is_dir():
         found = sorted(p.glob("*_qbn.pt"))
@@ -46,7 +45,7 @@ def find_fsm_file(path: str | Path) -> Path:
 
 
 class JaxMMNFSM:
-    """An extracted FSM (its fine-tuned MMN, from <student>/<...>_qbn.pt) as pure JAX functions."""
+    """An extracted FSM (its fine-tuned MMN from <student>/<...>_qbn.pt) as pure JAX functions."""
 
     def __init__(self, path: str | Path):
         import torch  # only to read the checkpoint
@@ -58,6 +57,14 @@ class JaxMMNFSM:
                 f"{self.path} is a table-method FSM (QBN_MMN=False). Only MMN FSMs can be run in JAX; "
                 "extract one with QBN_MMN=True."
             )
+        # Checkpoints saved before QBN_QUANTISER existed use tanh.
+        self.quantiser = saved.get("quantiser", "tanh")
+        if self.quantiser not in ("tanh", "koul"):
+            raise ValueError(f"{self.path} uses an unknown quantiser {self.quantiser!r}")
+        # What the observation QBN quantises; checkpoints saved before QBN_OBS_INPUT existed use raw.
+        self.obs_input = saved.get("obs_input", "raw")
+        if self.obs_input not in ("raw", "features"):
+            raise ValueError(f"{self.path} uses an unknown observation input {self.obs_input!r}")
         sd = {k: v.detach().cpu().numpy() for k, v in saved["mmn"].items()}
 
         def dense(name):  # torch Linear (out, in) -> x @ W + b
@@ -73,19 +80,23 @@ class JaxMMNFSM:
             "o_enc0": dense("obs_qbn.encoder.0"), "o_enc2": dense("obs_qbn.encoder.2"),
             "o_dec0": dense("obs_qbn.decoder.0"), "o_dec2": dense("obs_qbn.decoder.2"),
         }
-        self.obs_dim = sd["obs_qbn.encoder.0.weight"].shape[1]
+        self.obs_dim = sd["expert.embed.weight"].shape[1]
         self.hidden_dim = sd["expert.embed.weight"].shape[0]
         self.n_actions = sd["expert.head.weight"].shape[0]
 
-    # The MMN, as in mmn.MMN / TorchRNNQ / qbn_fsm.QBN
+    # The MMN, as in mmn.MMN, TorchRNNQ and qbn_fsm.QBN.
 
     def _dense(self, name, x):
         w, b = self.params[name]
         return x @ w + b
 
     def _encode(self, prefix, x):
-        # round(tanh(.)): the ternary quantiser without its straight-through gradient
-        return jnp.round(jnp.tanh(self._dense(f"{prefix}_enc2", jnp.tanh(self._dense(f"{prefix}_enc0", x)))))
+        # qbn_fsm.ternary without its straight-through gradient.
+        x = self._dense(f"{prefix}_enc2", jnp.tanh(self._dense(f"{prefix}_enc0", x)))
+        soft = jnp.tanh(x)
+        if self.quantiser == "koul":
+            soft = 1.5 * soft + 0.5 * jnp.tanh(-3 * x)
+        return jnp.round(soft)
 
     def _decode_hidden(self, code):
         return jnp.tanh(self._dense("h_dec2", jnp.tanh(self._dense("h_dec0", code))))
@@ -93,27 +104,38 @@ class JaxMMNFSM:
     def _decode_obs(self, code):
         return self._dense("o_dec2", jnp.tanh(self._dense("o_dec0", code)))
 
-    def _gru(self, h, x):
-        """flax GRUCell, as ported in TorchRNNQ.step (the hr/hz biases are zero in gate_h)."""
-        ir, iz, in_ = jnp.split(self._dense("gate_i", jax.nn.relu(self._dense("embed", x))), 3, axis=-1)
+    def _features(self, obs):
+        return jax.nn.relu(self._dense("embed", obs))
+
+    def _gru(self, h, features):
+        """Flax GRUCell, as ported in TorchRNNQ.gru (the hr and hz biases in gate_h are zero)."""
+        ir, iz, in_ = jnp.split(self._dense("gate_i", features), 3, axis=-1)
         hr, hz, hn = jnp.split(self._dense("gate_h", h), 3, axis=-1)
         r, z = jax.nn.sigmoid(ir + hr), jax.nn.sigmoid(iz + hz)
         n = jnp.tanh(in_ + r * hn)
         return (1 - z) * n + z * h
 
     def initial_state(self, n_units: int) -> jax.Array:
-        """Every unit's start state: the code of the expert's all-zero memory. (n_units, latent)"""
+        """Return each unit's start state, the code of the teacher's zero memory: (n_units, latent)."""
         return self._encode("h", jnp.zeros((n_units, self.hidden_dim)))
 
     def step(self, state, obs, avail):
-        """One FSM step for every unit. obs (n, obs_dim) in the expert's format (raw observation +
-        one-hot unit id, zeros for dead units); avail (n, n_actions) legal-action mask.
+        """Advance the FSM by one step for every unit.
+
+        Args:
+            obs: (n, obs_dim) in the teacher's format (observation plus one-hot unit ID; zeros for
+                dead units).
+            avail: (n, n_actions) legal-action mask.
 
         Returns:
-            tuple: (next state codes, actions): the next state's highest-Q legal action per unit.
+            tuple: (next state codes, actions), each unit's highest-Q legal action in its next state.
         """
-        symbol = self._encode("o", obs)
-        nxt = self._encode("h", self._gru(self._decode_hidden(state), self._decode_obs(symbol)))
+        # As in mmn.MMN.encode_obs and step_codes.
+        if self.obs_input == "features":
+            features = self._decode_obs(self._encode("o", self._features(obs)))
+        else:
+            features = self._features(self._decode_obs(self._encode("o", obs)))
+        nxt = self._encode("h", self._gru(self._decode_hidden(state), features))
         q = self._dense("head", self._decode_hidden(nxt))
         q = jnp.where(avail.astype(bool), q, -1e9)
         return nxt, jnp.argmax(q, axis=-1).astype(jnp.int32)
@@ -121,25 +143,24 @@ class JaxMMNFSM:
 
 @dataclass
 class State:
-    state: ...       # the SMAX state
-    fsm_state: ...   # each blue unit's FSM state code, (num_allies, latent)
+    state: ...       # SMAX state
+    fsm_state: ...   # FSM state code of each blue unit, (num_allies, latent)
 
 
 class FSMAllySMAX(MultiAgentEnv):
-    """SMAX in which the FSM plays blue (the ally units) and the agents are red (the enemy units).
+    """SMAX in which the FSM controls blue (allies) and the agents are red (enemies).
 
-    Same interface as HeuristicEnemySMAX with the teams' roles swapped: observations, actions,
-    rewards and dones are the red units'. "SMAX" in the class name makes JaxMARL's CTRolloutManager
-    apply its SMAX settings (world_state, avail actions). infos["red_won"] says whether red won on
-    this step; use RedWinLogWrapper rather than SMAXLogWrapper, which infers wins from rewards >= 1.
+    Same interface as HeuristicEnemySMAX with the roles reversed: observations, actions, rewards
+    and dones belong to the red units. "SMAX" in the class name makes JaxMARL's CTRolloutManager
+    apply its SMAX handling (world_state, available actions). infos["red_won"] indicates whether
+    red won on this step; use RedWinLogWrapper rather than SMAXLogWrapper, which infers wins from
+    rewards >= 1.
 
-    Approach shaping (shaping > 0, for training only): every red unit's reward gets the
-    potential-based term F = gamma * phi(s') - phi(s), with phi(s) = -shaping * (mean distance from
-    the alive red units to their nearest alive blue unit) / map width, and phi = 0 once the episode
-    ends. Over an episode the terms telescope to -phi(s_0), which depends only on the start, so every
-    policy's return shifts by the same constant: which policy is best is unchanged (Ng, Harada &
-    Russell, 1999), but red is pulled towards blue while it explores. gamma must be the learner's
-    discount factor for this to hold exactly.
+    Approach shaping (shaping > 0, training only): each red unit's reward receives the
+    potential-based term F = gamma * phi(s') - phi(s), where phi(s) = -shaping * (mean distance from
+    surviving red units to the nearest surviving blue unit) / map width, and phi = 0 at episode end.
+    The terms telescope to -phi(s_0), so all returns shift by the same constant and the optimal
+    policy is unchanged (Ng, Harada & Russell, 1999). gamma must equal the learner's discount factor.
     """
 
     def __init__(self, fsm: JaxMMNFSM, shaping: float = 0.0, gamma: float = 0.99, **env_kwargs):
@@ -157,7 +178,7 @@ class FSMAllySMAX(MultiAgentEnv):
         self.observation_spaces = {a: self._env.observation_spaces[a] for a in self.agents}
         self.action_spaces = {a: self._env.action_spaces[a] for a in self.agents}
 
-        # The FSM reads what its expert read in training: the observation plus a one-hot id
+        # The FSM expects its teacher's input format: the observation plus a one-hot unit ID.
         expected = self._env.observation_spaces[self.ally_agents[0]].shape[0] + self.num_allies
         if fsm.obs_dim != expected or fsm.n_actions != self._env.action_spaces[self.ally_agents[0]].n:
             raise ValueError(
@@ -181,19 +202,19 @@ class FSMAllySMAX(MultiAgentEnv):
         return self._red_obs(obs), State(state=state, fsm_state=self.fsm.initial_state(self.num_allies))
 
     def blue_actions(self, state: State):
-        """The FSM's step for the blue units in this state: (next FSM states, actions)."""
+        """Return the FSM step for the blue units in this state: (next FSM states, actions)."""
         smax_state = state.state
         obs = self._env.get_obs(smax_state)
         avail = self._env.get_avail_actions(smax_state)
         x = jnp.stack([obs[a].ravel() for a in self.ally_agents])
         x = jnp.concatenate([x, self._ally_ids], axis=-1)
-        # As CTRolloutManager did for the expert: dead units observe zeros
+        # As in CTRolloutManager during training: dead units observe zeros.
         x = jnp.where(smax_state.unit_alive[: self.num_allies, None], x, 0.0)
         return self.fsm.step(state.fsm_state, x, jnp.stack([avail[a] for a in self.ally_agents]))
 
     def potential(self, smax_state) -> jax.Array:
-        """phi(s) for the approach shaping: -shaping x mean distance (alive red to nearest alive
-        blue) / map width; 0 when either side has no units left."""
+        """Return the shaping potential phi(s): -shaping * mean distance (surviving red to nearest
+        surviving blue) / map width, or 0 if either side has no units left."""
         nb = self.num_allies
         pos, alive = smax_state.unit_positions, smax_state.unit_alive
         blue_alive, red_alive = alive[:nb], alive[nb:]
@@ -216,7 +237,7 @@ class FSMAllySMAX(MultiAgentEnv):
         red_won = done & ~alive[: self.num_allies].any() & alive[self.num_allies :].any()
         red_rewards = {a: rewards[a] for a in self.agents}
         if self.shaping:
-            # phi = 0 at the end of the episode, so the terms telescope exactly
+            # phi = 0 at episode end, so the terms telescope exactly.
             bonus = self.gamma * jnp.where(done, 0.0, self.potential(smax_state)) - self.potential(state.state)
             red_rewards = {a: r + bonus for a, r in red_rewards.items()}
         red_dones = {a: dones[a] for a in self.agents}
@@ -247,8 +268,8 @@ class FSMAllySMAX(MultiAgentEnv):
 
 
 class RedWinLogWrapper(SMAXLogWrapper):
-    """SMAXLogWrapper for FSMAllySMAX: an episode counts as won when red won it (infos["red_won"],
-    from the units left alive), not when the last reward is >= 1, which shaping can change."""
+    """SMAXLogWrapper for FSMAllySMAX: an episode is won when red wins it (infos["red_won"], from
+    surviving units) rather than when the final reward is >= 1, which shaping can alter."""
 
     @partial(jax.jit, static_argnums=(0,))
     def step(self, key, state: SMAXLogEnvState, action):
