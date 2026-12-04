@@ -170,9 +170,21 @@ function smooth(ys) {
     return win.length ? win.reduce((a, b) => a + b, 0) / win.length : null;
   });
 }
+// Evaluation win-rate bars: runs by algorithm, then time; "2026-12-02_181322" -> "2 Dec 2026, 18:13".
+const evalOrder = list => list.slice().sort((a, b) => algRank(a.alg) - algRank(b.alg) || a.alg.localeCompare(b.alg)
+  || (a.run_id ?? "").localeCompare(b.run_id ?? ""));
+const shortTime = t => (prettyTime(t) ?? "").replace(/(\d\d:\d\d):\d\d/, "$1");
+/** A red run's evaluation against its FSM's teacher: the opponent must be the run the FSM was distilled from. */
+const teacherEval = e => (e.other_evals || []).find(o => e.opponent_fsm?.run_id && o.opponent_run
+  && o.opponent === `blue-${e.opponent_fsm.alg}` && o.opponent_run.replace(/\/+$/, "").endsWith(`/${e.opponent_fsm.run_id}`));
+
 async function renderBlueCharts() {
   if (!state.blueMap || !$("#tab-blue").classList.contains("active")) return;
   const shown = mapRuns(state.blueMap).filter(e => e.metrics && state.plotted.has(e.id));
+  winRateBars($("#chart-blue-eval"), evalOrder(shown).filter(e => e.eval_win_rate != null).map(e => ({
+    label: ALG_LABEL(e.alg), sub: shortTime(e.run_id), color: runColor(e),
+    bars: [{ name: "vs heuristic red", p: e.eval_win_rate, n: e.eval_episodes }],
+  })), { yLabel: "blue evaluation win rate", empty: shown.length ? "None of the plotted runs has been evaluated yet." : "Tick <b>Plot</b> on a run above." });
   const curves = await Promise.all(shown.map(e => metricsCache[e.metrics] ??= api(`/api/metrics?path=${encodeURIComponent(e.metrics)}`)));
   const algs = new Set(shown.map(e => e.alg));
   const name = e => shown.filter(x => x.alg === e.alg).length > 1 || algs.size < shown.length ? `${ALG_LABEL(e.alg)} · ${e.run_id}` : ALG_LABEL(e.alg);
@@ -290,6 +302,14 @@ function renderRed() {
 async function renderRedCharts() {
   if (!state.redMap || !$("#tab-red").classList.contains("active")) return;
   const all = redRuns(state.redMap), shown = all.filter(e => e.metrics && state.redPlotted.has(e.id));
+  winRateBars($("#chart-red-eval"), evalOrder(shown).filter(e => e.eval_win_rate != null || teacherEval(e)).map(e => {
+    const t = teacherEval(e);
+    return { label: `${ALG_LABEL(e.alg)} vs ${e.opponent_fsm ? `${ALG_LABEL(e.opponent_fsm.alg)} ${e.opponent_fsm.kind ?? ""}`.trim() : "FSM"}`,
+      sub: shortTime(e.run_id), color: redColor(e),
+      bars: [{ name: "vs FSM (student)", p: e.eval_win_rate, n: e.eval_episodes },
+        { name: "vs teacher", p: t?.win_rate, n: t?.episodes, light: true }] };
+  }), { yLabel: "red evaluation win rate", keys: [{ name: "vs FSM (student)" }, { name: "vs teacher", light: true }],
+    empty: shown.length ? "None of the plotted runs has been evaluated yet." : "Tick <b>Plot</b> on a run above." });
   const curves = await Promise.all(shown.map(e => metricsCache[e.metrics] ??= api(`/api/metrics?path=${encodeURIComponent(e.metrics)}`)));
   const name = e => shown.length > 1 ? `${ALG_LABEL(e.alg)} · ${prettyTime(e.run_id)}` : ALG_LABEL(e.alg);
   const series = (key, smoothed) => shown.map((e, i) => ({ name: name(e), color: redColor(e), x: curves[i].env_step,

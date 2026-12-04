@@ -38,6 +38,10 @@
       <div class="card"><h3>Win rate during training</h3><div id="chart-winrate" class="chart"></div></div>
       <div class="card"><h3>Episode return during training <span class="tag">smoothed</span></h3><div id="chart-returns" class="chart"></div></div>
     </div>
+    <div class="card"><h3>Evaluation win rate</h3><div id="chart-blue-eval" class="chart"></div>
+      <p class="note">Final greedy evaluation of each run selected with <b>Plot</b>, against the heuristic red team (<code>EPISODES</code> in <code>.sim_env</code>).
+        Error bars are 95% Wilson intervals over the evaluation episodes: they show how precisely one trained model was measured,
+        <b>not</b> how much results vary between training seeds.</p></div>
     <div class="card"><h3>Expert demonstrations</h3>
       <p class="note">One row per alive blue unit per step. These are the training data for every student in stage 2.</p>
       <div id="demos"></div></div>
@@ -130,6 +134,10 @@
           counting draws as red wins). A learned red team above it plays the FSM better than the heuristic does.</p></div>
       <div class="card"><h3>Red episode return during training <span class="tag">smoothed</span></h3><div id="chart-red-returns" class="chart"></div></div>
     </div>
+    <div class="card"><h3>Red evaluation win rate: FSM vs teacher</h3><div id="chart-red-eval" class="chart"></div>
+      <p class="note">Final greedy evaluation of each run selected with <b>Plot</b>. Solid: against the FSM it trained on. Light: against the teacher that
+        FSM was distilled from (only an evaluation against that exact teacher run counts). The difference is the transfer gap.
+        Error bars are 95% Wilson intervals over the evaluation episodes, <b>not</b> variation between training seeds.</p></div>
   </section>
 
   <!-- Replay -->
