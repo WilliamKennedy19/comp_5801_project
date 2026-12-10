@@ -13,7 +13,7 @@ TEAM=red_team
 #   fsm          an extracted FSM or tree, passed as Simulation(red_fsm_controller=...)
 # With TRAIN_TEAM=red_team this is the algorithm red learns (iql, vdn or qmix), using
 # ../../policy/policy_config/envs/.<ALG>_env.
-ALG=heuristic
+ALG=vdn
 
 # Run to load, by folder name (e.g. 2026-11-30_222452). Unset: newest run with weights.
 # RUN_ID=

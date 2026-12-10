@@ -128,6 +128,94 @@ def expert_run_dir(cfg: FSMDistillationConfiguration) -> Path:
     return run_dirs.resolve_run_path(cfg.EXPERT_RUN)
 
 
+# Settings taken from the source student with QBN_MMN_INIT: the split, the MMN's architecture and
+# the settings of the phases that are skipped, so that the saved settings describe the student.
+INIT_SETTINGS = ("SEED", "VAL_FRACTION", "QBN_HIDDEN_LATENT", "QBN_OBS_LATENT", "QBN_QUANTISER",
+                 "QBN_OBS_INPUT", "QBN_WIDTH", "QBN_EPOCHS", "QBN_BATCH_SIZE", "QBN_LR",
+                 "QBN_USE_ACTION_LOSS", "QBN_ACTION_WEIGHT", "QBN_FINETUNE_EPOCHS")
+
+
+def load_mmn_init(cfg: FSMDistillationConfiguration) -> tuple[FSMDistillationConfiguration, dict | None]:
+    """QBN_MMN_INIT: load the source student's MMN checkpoint and adopt its settings.
+
+    A folder uses its <stem>_finetuned.pt if present, otherwise its final <stem>_qbn.pt; a file is
+    used as given. The source must be an MMN student of the same teacher.
+
+    Returns:
+        (cfg with INIT_SETTINGS taken from the source, init), where init holds "dir" (source folder),
+        "file", "saved" (the checkpoint), "metrics" (the source's metrics file) and "rounds_done"
+        (QBN DAgger rounds already in the checkpoint: 0 for a fine-tuned MMN). init is None without
+        QBN_MMN_INIT.
+    """
+    if not cfg.QBN_MMN_INIT:
+        return cfg, None
+    if cfg.METHOD != "qbn" or not cfg.QBN_MMN:
+        sys.exit("QBN_MMN_INIT requires METHOD=qbn and QBN_MMN=True.")
+    path = run_dirs.resolve_run_path(cfg.QBN_MMN_INIT)
+    if path.is_dir():
+        found = sorted(path.glob("*_finetuned.pt")) or sorted(path.glob("*_qbn.pt"))
+        if len(found) != 1:
+            sys.exit(f"QBN_MMN_INIT: expected one *_finetuned.pt or *_qbn.pt in {path}, found {len(found)}.")
+        path = found[0]
+    if not path.is_file():
+        sys.exit(f"QBN_MMN_INIT: no checkpoint at {path}.")
+    metrics_files = sorted(path.parent.glob("*_metrics.json"))
+    if len(metrics_files) != 1:
+        sys.exit(f"QBN_MMN_INIT: expected one *_metrics.json beside {path.name}, found {len(metrics_files)}.")
+    metrics = json.loads(metrics_files[0].read_text())
+    settings = metrics.get("settings", {})
+
+    source_teacher = settings.get("EXPERT_RUN")
+    if not source_teacher or run_dirs.resolve_run_path(source_teacher) != expert_run_dir(cfg):
+        sys.exit(f"QBN_MMN_INIT: the source was distilled from {source_teacher}, not EXPERT_RUN {cfg.EXPERT_RUN}.")
+    saved = th.load(path, map_location="cpu", weights_only=False)
+    if "mmn" not in saved:
+        sys.exit(f"QBN_MMN_INIT: {path} is not an MMN checkpoint (QBN_MMN=False).")
+
+    if path.name.endswith("_finetuned.pt"):
+        rounds_done = 0
+    else:
+        rounds = [r["round"] for r in metrics.get("qbn_dagger") or []]
+        rounds_done = saved.get("dagger", {}).get("rounds_done", max(rounds, default=0))
+
+    update = {k: settings[k] for k in INIT_SETTINGS if k in settings}
+    for k, v in update.items():
+        if getattr(cfg, k) != v:
+            print(f"QBN_MMN_INIT: {k}={v} from the source (.fsm_env: {getattr(cfg, k)})")
+    if settings.get("QBN_Q_TEMPERATURE", 0) != cfg.QBN_Q_TEMPERATURE:
+        print(f"QBN_MMN_INIT: the source was fine-tuned with QBN_Q_TEMPERATURE="
+              f"{settings.get('QBN_Q_TEMPERATURE', 0)}; DAgger uses {cfg.QBN_Q_TEMPERATURE}.")
+    print(f"QBN_MMN_INIT: starting from {run_dirs.display_path(path)} "
+          f"({'fine-tuned MMN' if rounds_done == 0 else f'after {rounds_done} QBN DAgger rounds'})")
+    return cfg.model_copy(update=update), {"dir": path.parent, "file": path, "saved": saved,
+                                           "metrics": metrics, "rounds_done": int(rounds_done)}
+
+
+def mmn_from_checkpoint(expert, saved: dict, device):
+    """Rebuild a saved MMN around expert (whose weights it replaces with the saved fine-tuned ones).
+    Layer sizes are read from the saved weights."""
+    import mmn as m
+    import qbn_fsm as q
+
+    sd = saved["mmn"]
+
+    def qbn(name: str, bounded: bool):
+        first, last = sd[f"{name}.encoder.0.weight"], sd[f"{name}.encoder.2.weight"]
+        return q.QBN(first.shape[1], last.shape[0], first.shape[0], bounded_output=bounded,
+                     quantiser=saved.get("quantiser", "tanh"))
+
+    mmn = m.MMN(expert, qbn("hidden_qbn", True), qbn("obs_qbn", False), saved.get("obs_input", "raw"))
+    mmn.load_state_dict(sd)
+    return mmn.to(device).eval()
+
+
+def save_mmn_checkpoint(mmn, cfg: FSMDistillationConfiguration, path: Path, **extra):
+    """Save the MMN's weights and architecture settings (loadable with QBN_MMN_INIT)."""
+    th.save({"mmn": mmn.state_dict(), "hidden_latent": cfg.QBN_HIDDEN_LATENT,
+             "obs_latent": cfg.QBN_OBS_LATENT, "width": cfg.QBN_WIDTH, "quantiser": cfg.QBN_QUANTISER,
+             "obs_input": cfg.QBN_OBS_INPUT, "seed": cfg.SEED, **extra}, path)
+
+
 def load_demos(cfg: FSMDistillationConfiguration) -> dict[str, np.ndarray]:
     """Load the teacher's demonstrations from <EXPERT_RUN>/eval/demos.npz."""
     path = expert_run_dir(cfg) / run_dirs.DEMOS
@@ -494,9 +582,11 @@ def feature_rows(expert, obs: np.ndarray, device) -> np.ndarray:
     return np.concatenate([expert.features(x.to(device)).cpu().numpy() for x in rows])
 
 
-def run_qbn_fsm(cfg: FSMDistillationConfiguration, demos: dict, train: dict, val: dict, stem: Path):
+def run_qbn_fsm(cfg: FSMDistillationConfiguration, demos: dict, train: dict, val: dict, stem: Path,
+                init: dict | None = None):
     """METHOD=qbn: quantise the teacher's hidden states and observations, extract and minimise
-    the FSM, evaluate it offline (held-out episodes) and online (playing SMAX), and save it."""
+    the FSM, evaluate it offline (held-out episodes) and online (playing SMAX), and save it.
+    init (load_mmn_init): start from a saved MMN instead of training the QBNs and fine-tuning."""
     import qbn_fsm as q
 
     if "hidden" not in train:
@@ -535,6 +625,21 @@ def run_qbn_fsm(cfg: FSMDistillationConfiguration, demos: dict, train: dict, val
             expert_q.attach(val_seqs)
             print(f"Q-weighted loss | temperature {cfg.QBN_Q_TEMPERATURE} x typical Q gap "
                   f"{expert_q.scale:.4f} (median best - second-best legal Q)")
+
+    if init is not None:
+        # QBN_MMN_INIT: the source's MMN replaces QBN training and fine-tuning. Their history and
+        # metrics are copied from the source. expert_q was taken from the original teacher above.
+        source = init["metrics"]
+        RESULTS["history"] = [{**r, "copied": True} for r in source.get("history", [])
+                              if r.get("phase") != "qbn_dagger_finetune" or init["rounds_done"] > 0]
+        qbn_metrics = {k: v for k, v in source.get("final", {}).items()
+                       if k.startswith(("hidden_", "obs_val_", "mmn_accuracy_before", "mmn_q_regret_before"))}
+        if expert_q is not None:
+            qbn_metrics["q_scale"] = expert_q.scale
+        return run_mmn(cfg, mmn_from_checkpoint(expert, init["saved"], device), train_seqs, val_seqs, val,
+                       action_names, qbn_metrics, stem, device,
+                       traj_episode=train["episode"][train_seqs["rows"][:, 0]], train=train,
+                       expert_q=expert_q, init=init)
 
     # 1. Quantised bottleneck networks for the hidden state and the observation.
     qbn_args = {"width": cfg.QBN_WIDTH, "epochs": cfg.QBN_EPOCHS, "batch_size": cfg.QBN_BATCH_SIZE,
@@ -679,33 +784,57 @@ def run_qbn_fsm(cfg: FSMDistillationConfiguration, demos: dict, train: dict, val
 
 def run_mmn(cfg: FSMDistillationConfiguration, mmn, train_seqs: dict, val_seqs: dict, val: dict,
             action_names: list[str], qbn_metrics: dict, stem: Path, device, traj_episode,
-            train: dict, expert_q=None):
+            train: dict, expert_q=None, init: dict | None = None):
     """QBN_MMN: insert the trained QBNs into the teacher's GRU (a Moore machine network),
     optionally fine-tune it (on the demonstrations, then with DAgger), extract and minimise its FSM,
     and evaluate and save it. expert_q (mmn.ExpertQ, QBN_Q_TEMPERATURE > 0) enables Q-weighted
-    fine-tuning and Q-regret metrics."""
+    fine-tuning and Q-regret metrics. init (load_mmn_init): mmn is a loaded checkpoint, so
+    fine-tuning is skipped and DAgger starts, or continues, from it.
+
+    Saves <stem>_finetuned.pt (the MMN after fine-tuning, before DAgger) and <stem>_qbn.pt (the
+    final MMN, the FSM's codebooks and, after DAgger, the state needed to continue it)."""
     import mmn as m
     import qbn_fsm as q
 
     # 2. The MMN, before and after fine-tuning.
     mmn.eval()
-    start = m.val_metrics(mmn, val_seqs)
-    before = start["val_mmn_accuracy"]
-    print(f"MMN (QBNs inserted, no fine-tuning) | val accuracy {before:.3f}"
-          + (f" | val Q regret {start['val_q_regret']:.3f}" if "val_q_regret" in start else ""))
-    if cfg.QBN_FINETUNE_EPOCHS > 0:
-        RESULTS["history"].append({"phase": "finetune", "epoch": 0, **start})
-        m.finetune(mmn, train_seqs, val_seqs, cfg.QBN_FINETUNE_EPOCHS, cfg.QBN_FINETUNE_BATCH_SIZE,
-                   cfg.QBN_FINETUNE_LR, on_epoch=log_history("finetune"),
-                   temperature=cfg.QBN_Q_TEMPERATURE, max_grad_norm=cfg.QBN_MAX_GRAD_NORM)
-    mmn.eval()
+    finetuned_path = stem.with_name(f"{stem.name}_finetuned.pt")
+    if init is None:
+        start = m.val_metrics(mmn, val_seqs)
+        before = start["val_mmn_accuracy"]
+        print(f"MMN (QBNs inserted, no fine-tuning) | val accuracy {before:.3f}"
+              + (f" | val Q regret {start['val_q_regret']:.3f}" if "val_q_regret" in start else ""))
+        if cfg.QBN_FINETUNE_EPOCHS > 0:
+            RESULTS["history"].append({"phase": "finetune", "epoch": 0, **start})
+            m.finetune(mmn, train_seqs, val_seqs, cfg.QBN_FINETUNE_EPOCHS, cfg.QBN_FINETUNE_BATCH_SIZE,
+                       cfg.QBN_FINETUNE_LR, on_epoch=log_history("finetune"),
+                       temperature=cfg.QBN_Q_TEMPERATURE, max_grad_norm=cfg.QBN_MAX_GRAD_NORM)
+        mmn.eval()
+    else:
+        source = init["metrics"].get("final", {})
+        before = source.get("mmn_accuracy_before_finetune")
+        start = ({"val_q_regret": source["mmn_q_regret_before_finetune"]}
+                 if "mmn_q_regret_before_finetune" in source else {})
+        loaded = m.val_metrics(mmn, val_seqs)
+        RESULTS["init_from"] = {"source": run_dirs.display_path(init["dir"]), "file": init["file"].name,
+                                "rounds_done": init["rounds_done"],
+                                "val_mmn_accuracy": loaded["val_mmn_accuracy"]}
+        print(f"Loaded MMN | val accuracy {loaded['val_mmn_accuracy']:.3f}"
+              + (f" | val Q regret {loaded['val_q_regret']:.3f}" if "val_q_regret" in loaded else "")
+              + " (QBN training and fine-tuning skipped)")
+    if init is None or init["rounds_done"] == 0:
+        save_mmn_checkpoint(mmn, cfg, finetuned_path)
+        print(f"Saved the fine-tuned MMN to {finetuned_path.name}")
 
     # 2b. DAgger: the MMN plays, the teacher labels the states reached, and the MMN is fine-tuned on
     # all data. The FSM is then extracted from the demonstrations and the DAgger games.
-    runner = None
+    runner, dagger_state = None, None
     if cfg.QBN_DAGGER_ROUNDS > 0:
-        runner, train_seqs, traj_episode = run_qbn_dagger(cfg, mmn, train, train_seqs, val_seqs, device,
-                                                          expert_q=expert_q)
+        runner, train_seqs, traj_episode, dagger_state = run_qbn_dagger(
+            cfg, mmn, train, train_seqs, val_seqs, device, expert_q=expert_q, init=init)
+    elif init is not None and init["rounds_done"] > 0:
+        dagger_state = init["saved"].get("dagger")  # kept, so the student can be continued again
+        RESULTS["qbn_dagger"] = [{**r, "copied": True} for r in init["metrics"].get("qbn_dagger") or []]
 
     # 3. FSM: every state, symbol and transition the MMN visits on the training trajectories.
     fsm = m.extract(mmn, train_seqs, len(action_names))
@@ -736,11 +865,15 @@ def run_mmn(cfg: FSMDistillationConfiguration, mmn, train_seqs: dict, val_seqs: 
     # 4. Offline evaluation on the held-out episodes.
     policy = m.MMNPolicy(mmn, fsm, block, device)
     metrics = m.evaluate_offline(policy, mmn, val_seqs, val)
+    # Q regret needs the teacher's Q-values (QBN_Q_TEMPERATURE > 0 in this run). The value before
+    # fine-tuning may instead come from a QBN_MMN_INIT source that used Q-weighting, so each is
+    # recorded only when available.
+    now = m.val_metrics(mmn, val_seqs)
     metrics.update({
         **qbn_metrics,
         "mmn_accuracy_before_finetune": before,
-        **({"mmn_q_regret_before_finetune": start["val_q_regret"],
-            "mmn_q_regret": m.val_metrics(mmn, val_seqs)["val_q_regret"]} if "val_q_regret" in start else {}),
+        **({"mmn_q_regret_before_finetune": start["val_q_regret"]} if "val_q_regret" in start else {}),
+        **({"mmn_q_regret": now["val_q_regret"]} if "val_q_regret" in now else {}),
         "raw_states": len(fsm["state_codes"]),
         "states": n_states,
         "obs_symbols": len(fsm["obs_codes"]),
@@ -770,20 +903,10 @@ def run_mmn(cfg: FSMDistillationConfiguration, mmn, train_seqs: dict, val_seqs: 
                 for b in range(n_states)]
     save_fsm(cfg, stem, int(block[0]), merged_table, merged_visits, merged_counts, action_names,
              fsm["obs_codes"], metrics, rankings=rankings)
-    th.save(
-        {
-            "mmn": mmn.state_dict(),  # teacher (fine-tuned) and both QBNs
-            "hidden_latent": cfg.QBN_HIDDEN_LATENT,
-            "obs_latent": cfg.QBN_OBS_LATENT,
-            "width": cfg.QBN_WIDTH,
-            "quantiser": cfg.QBN_QUANTISER,
-            "obs_input": cfg.QBN_OBS_INPUT,
-            "state_codes": fsm["state_codes"],
-            "state_block": block,
-            "obs_codes": fsm["obs_codes"],
-        },
-        stem.with_name(f"{stem.name}_qbn.pt"),
-    )
+    # The MMN (fine-tuned teacher and both QBNs), the codebooks and, after DAgger, its state.
+    save_mmn_checkpoint(mmn, cfg, stem.with_name(f"{stem.name}_qbn.pt"), state_codes=fsm["state_codes"],
+                        state_block=block, obs_codes=fsm["obs_codes"],
+                        **({"dagger": dagger_state} if dagger_state is not None else {}))
     print(f"Saved the MMN and codebooks to {stem.name}_qbn.pt")
 
 
@@ -791,7 +914,7 @@ DAGGER_KEYS = ("obs", "avail", "acts", "episode", "agent", "step")
 
 
 def run_qbn_dagger(cfg: FSMDistillationConfiguration, mmn, train: dict, train_seqs: dict,
-                   val_seqs: dict, device, expert_q=None):
+                   val_seqs: dict, device, expert_q=None, init: dict | None = None):
     """QBN_DAGGER_ROUNDS > 0: DAgger with the MMN as the student. With expert_q
     (QBN_Q_TEMPERATURE > 0), the new games also receive the original teacher's Q-values for the
     Q-weighted loss.
@@ -809,8 +932,15 @@ def run_qbn_dagger(cfg: FSMDistillationConfiguration, mmn, train: dict, train_se
     end, and the FSM is extracted from it. The round is recorded in
     RESULTS["final"]["qbn_dagger_best_round"].
 
+    Continuing (init with rounds_done = k > 0): rounds are numbered k+1 onwards, with beta, game
+    seeds and fine-tuning epochs as in an uninterrupted run. The source's rows are copied into
+    RESULTS["qbn_dagger"], and its DAgger games and optimiser state are restored if its checkpoint
+    holds them (checkpoints saved before they were added do not). The loaded MMN, re-evaluated on
+    the same solo games, competes for the best round under the source's best round number.
+
     Returns:
-        tuple: (runner, aggregated training sequences, the episode of each trajectory).
+        tuple: (runner, aggregated training sequences, the episode of each trajectory, state), where
+        state ("data", "optimiser", "rounds_done", "best_round") is saved to continue later.
     """
     import jax
     import mmn as m
@@ -832,9 +962,29 @@ def run_qbn_dagger(cfg: FSMDistillationConfiguration, mmn, train: dict, train_se
 
     data = {k: train[k] for k in DAGGER_KEYS}
     next_episode = int(data["episode"].max()) + 1_000_000  # DAgger games receive their own episode IDs.
+    done = init["rounds_done"] if init is not None else 0
+    saved_state = init["saved"].get("dagger") if done else None
+    if saved_state is not None:
+        data = {k: np.concatenate([data[k], saved_state["data"][k]]) for k in DAGGER_KEYS}
+        next_episode = int(data["episode"].max()) + 1
+        train_seqs = m.sequences(data, device)
+        if expert_q is not None:
+            expert_q.attach(train_seqs)
+    elif done:
+        print(f"QBN DAgger: the source checkpoint has no saved DAgger games or optimiser state; rounds "
+              f"{done + 1}+ train on the demonstrations and new games only, with a new optimiser.")
+
     first = {"round": 0, "beta": None, "rows": int(len(data["acts"])), "new_rows": 0,
              **m.val_metrics(mmn, val_seqs), "alone_win_rate": alone_win_rate()}
-    RESULTS["qbn_dagger"] = [first]
+    if done:
+        # The loaded MMN is the source's best (or last) round, labelled with that round's number.
+        first["round"] = saved_state.get("best_round", done) if saved_state else \
+            init["metrics"].get("final", {}).get("qbn_dagger_best_round", done)
+        RESULTS["qbn_dagger"] = [{**r, "copied": True} for r in init["metrics"].get("qbn_dagger") or []]
+        RESULTS["final"]["qbn_dagger_loaded_alone_win_rate"] = first["alone_win_rate"]
+        print(f"QBN DAgger: continuing after round {done} from the MMN of round {first['round']}")
+    else:
+        RESULTS["qbn_dagger"] = [first]
     save_metrics()
 
     keep_best = cfg.QBN_DAGGER_KEEP_BEST and cfg.QBN_DAGGER_EVAL_EPISODES > 0
@@ -852,16 +1002,22 @@ def run_qbn_dagger(cfg: FSMDistillationConfiguration, mmn, train: dict, train_se
                         weights={k: v.detach().clone() for k, v in mmn.state_dict().items()})
 
     consider(first)
-    print(f"QBN DAgger round 0 | val MMN accuracy {first['val_mmn_accuracy']:.3f}"
+    print(f"QBN DAgger round {first['round']} | val MMN accuracy {first['val_mmn_accuracy']:.3f}"
           + (f" | alone win_rate {first['alone_win_rate']:.3f}" if first["alone_win_rate"] is not None else ""))
 
     # One optimiser for all rounds: a fresh Adam optimiser moves nearly every weight by about the
     # learning rate in its first steps, which caused large swings between rounds.
     dagger_lr = cfg.QBN_DAGGER_LR or cfg.QBN_FINETUNE_LR
     optimiser = th.optim.Adam(mmn.parameters(), lr=dagger_lr)
+    if saved_state is not None and saved_state.get("optimiser") is not None:
+        optimiser.load_state_dict(saved_state["optimiser"])
+        for group in optimiser.param_groups:
+            group["lr"] = dagger_lr
 
     key = jax.random.PRNGKey(cfg.SEED + 2)
-    for round_num in range(1, cfg.QBN_DAGGER_ROUNDS + 1):
+    for _ in range(done):  # skip the source's games, so that continued rounds play new ones
+        key = jax.random.split(key, cfg.QBN_DAGGER_EPISODES_PER_ROUND + 1)[0]
+    for round_num in range(done + 1, done + cfg.QBN_DAGGER_ROUNDS + 1):
         beta = float(beta_schedule(round_num))
         key, *keys = jax.random.split(key, cfg.QBN_DAGGER_EPISODES_PER_ROUND + 1)
         episodes, rollout_win_rate = play_episodes(run_episode, keys, student, beta)
@@ -914,7 +1070,14 @@ def run_qbn_dagger(cfg: FSMDistillationConfiguration, mmn, train: dict, train_se
         print(f"QBN DAgger: keeping the MMN from round {best['round']} (alone win_rate "
               f"{best['score'][0]:.3f})" + ("" if best["round"] != last_round else ", the last round"))
 
-    return (env, run_episode), train_seqs, data["episode"][train_seqs["rows"][:, 0]]
+    # Everything needed to continue DAgger later (QBN_MMN_INIT): the DAgger games (the
+    # demonstrations are reloaded from the teacher), the optimiser and the round reached.
+    is_dagger = data["episode"] >= int(train["episode"].max()) + 1_000_000
+    state = {"data": {k: v[is_dagger] for k, v in data.items()},
+             "optimiser": optimiser.state_dict(),
+             "rounds_done": done + cfg.QBN_DAGGER_ROUNDS,
+             "best_round": best["round"] if keep_best else done + cfg.QBN_DAGGER_ROUNDS}
+    return (env, run_episode), train_seqs, data["episode"][train_seqs["rows"][:, 0]], state
 
 
 def discovery_curve(events: np.ndarray, traj_episode: np.ndarray) -> list[dict]:
@@ -1004,6 +1167,7 @@ def run_fsm_distillation(expert_run: Path | str | None = None):
     blue run with weights and demonstrations) into the student selected by METHOD."""
     cfg = resolve_expert(fsm_distill_config, expert_run)
     print(f"Method: {cfg.METHOD}, expert: {cfg.ALG} on {cfg.MAP_NAME} ({cfg.EXPERT_RUN})")
+    cfg, init = load_mmn_init(cfg)  # before the seed and split, which it may replace
     th.manual_seed(cfg.SEED)
 
     demos = load_demos(cfg)
@@ -1021,7 +1185,7 @@ def run_fsm_distillation(expert_run: Path | str | None = None):
     save_metrics()
 
     if cfg.METHOD == "qbn":
-        run_qbn_fsm(cfg, demos, train_demos, val_demos, stem)
+        run_qbn_fsm(cfg, demos, train_demos, val_demos, stem, init=init)
     else:
         if cfg.METHOD == "tree":
             student = run_tree(cfg, demos, train_demos, val_demos, stem)

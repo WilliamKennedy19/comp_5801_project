@@ -7,7 +7,8 @@
 # For blue, remove TOTAL_TIMESTEPS (default 6M).
 # ---------------------------------------------------------------------------
 
-TOTAL_TIMESTEPS=6000000
+# Matches red IQL and QMIX against the 2s3z QMIX FSM (runs 2026-12-06_085104 and _085052).
+TOTAL_TIMESTEPS=2000000
 
 # Parallel environments. Each update collects QL_NUM_ENVS * QL_NUM_STEPS steps, so more
 # environments mean fewer updates for the same TOTAL_TIMESTEPS. Requires

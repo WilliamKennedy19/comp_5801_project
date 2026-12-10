@@ -214,6 +214,12 @@ canvas.map { width: 100%; aspect-ratio: 1; background: var(--map-bg); border: 1p
 .expert-row .teacher-tabs { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; padding: 10px 12px; border-top: 1px solid var(--grid);
   color: var(--text-3); font-size: 13px; }
 .expert-row .teacher-tabs .seg button .n { color: inherit; opacity: .75; }
+/* Distillation: the selected teacher's stats, between its tab and its students. */
+.expert-row .teacher-stats { display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: baseline; padding: 0 12px 10px;
+  font-size: 13px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.teacher-stats .tg { color: var(--text-3); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; margin-left: 6px; }
+.teacher-stats .tg:first-child { margin-left: 0; }
+.teacher-stats .tl { color: var(--text-3); }
 @media (max-width: 800px) { .expert-row > summary { grid-template-columns: 16px 1fr auto; } .expert-methods, .expert-best { display: none; } }
 
 /* Training-history chart: toggleable metric chips */
@@ -225,3 +231,20 @@ canvas.map { width: 100%; aspect-ratio: 1; background: var(--map-bg); border: 1p
 .chip.on .swatch { opacity: 1; }
 .chip .ax { font-size: 10.5px; color: var(--text-3); }
 .chip-group { font-size: 11.5px; color: var(--text-3); margin-right: 2px; align-self: center; }
+
+/* Students continued from another student (QBN_MMN_INIT), listed under it in the Students table. */
+.kid-toggle { font: inherit; font-size: 12px; padding: 1px 8px; border-radius: 9px; border: 1px solid var(--border);
+  background: var(--surface); color: var(--text-2); cursor: pointer; white-space: nowrap; }
+.kid-toggle:hover { background: var(--surface-2); }
+tr.kid-row > td { background: var(--surface-2); }
+tr.kid-row > td:nth-child(2) { padding-left: 24px; }
+/* Stage of a QBN student's MMN: a coloured left edge identifies it; the text names it. */
+.tag.stage-ft, .tag.stage-dagger, .tag.stage-raw { border-left-width: 4px; white-space: nowrap; }
+.tag.stage-ft { border-left-color: var(--s1); }
+.tag.stage-dagger { border-left-color: var(--s2); }
+.tag.stage-raw { border-left-color: var(--border); }
+/* QBN size groups (qbn-h<H>o<O>) in the Students table. */
+tr.kind-row > td { background: var(--surface); border-top: 1px solid var(--border); padding-top: 8px; }
+.kind-toggle { font: inherit; padding: 1px 8px 1px 0; border: none; background: none; color: var(--text); cursor: pointer; }
+.kind-toggle:hover { text-decoration: underline; }
+tr.kind-row .n { margin-left: 8px; }

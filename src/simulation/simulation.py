@@ -33,15 +33,16 @@ import run_dirs
 from policy.policy import Policy
 from policy.policy_config.policy_config import PolicyConfiguration
 from policy.policy_config.policy_config import ALGORITHMS
-from simulation.fsm_ally_env import FSMAllySMAX, JaxMMNFSM
+from simulation.fsm_ally_env import FSMAllySMAX, HeuristicController, JaxMMNFSM, TeacherController
 from simulation.simulation_config.simulation_config import SimulationConfiguration
 from simulation.trainer import Trainer
 from simulation.utils import demo_names, stack_demos
 from teams.team import BlueTeam, RedTeam
 
 
-# Algorithms red can learn against the blue FSM: their make_train accepts the environment, and
-# their observation format (observation plus one-hot ID) applies to red unchanged.
+# Algorithms red can learn against a fixed blue: their make_train accepts the environment, and
+# their observation format (observation plus one-hot ID) applies to red unchanged. The same
+# algorithms can play blue as the teacher (red oracle baseline), since they share that format.
 RED_TRAINABLE = ("iql", "vdn", "qmix")
 
 
@@ -60,8 +61,11 @@ class Simulation:
     (blue_fsm_controller).
 
     run() trains and/or evaluates the learning team according to TRAIN and EVALUATE. TRAIN_TEAM
-    selects the learner: blue (against the heuristic red team) or red (against the FSM in
-    FSM_PATH, on the compiled FSMAllySMAX environment).
+    selects the learner: blue (against the heuristic red team) or red, on the compiled FSMAllySMAX
+    environment, against the blue selected by ALG in .blue_env: the FSM in FSM_PATH (ALG=fsm), the
+    teacher network RUN_ID (ALG=iql, vdn or qmix; the oracle baseline) or SMAX's scripted policy
+    (ALG=heuristic; the naive baseline). A red run trained against one blue can be evaluated against
+    another with TRAIN=False.
     """
 
     def __init__(
@@ -88,6 +92,7 @@ class Simulation:
         self.blue_fsm_controller = blue_fsm_controller
         self.red_fsm_controller = red_fsm_controller
         self._blue_fsm = None  # JAX FSM for FSMAllySMAX, loaded once.
+        self._blue_controller = None  # blue's controller on FSMAllySMAX, built once.
         self.trainer = Trainer(self)
 
     # -----------------------------------------------------------------------
@@ -103,6 +108,51 @@ class Simulation:
     def learner_team(self) -> str:
         """The learner's team folder under output/<MAP>/: blue (teachers) or red."""
         return "red" if self.red_training else "blue"
+
+    @property
+    def blue_kind(self) -> str:
+        """What plays blue, from ALG in .blue_env: "fsm", "heuristic" or "network"."""
+        alg = self.blue.model_config.ALG
+        return alg if alg in ("fsm", "heuristic") else "network"
+
+    def red_opponent(self) -> str:
+        """Return the name of the blue that red plays (the vs-<opponent> of red run folders and the
+        eval_vs_<opponent> of evaluations): blue-qmix-fsm-h5o4 (FSM), blue-qmix (teacher network) or
+        blue-heuristic (scripted)."""
+        blue = self.blue.model_config
+        if self.blue_kind == "fsm":
+            return self.fsm_opponent()
+        if self.blue_kind == "heuristic":
+            return run_dirs.network_opponent("blue", "heuristic")
+        return run_dirs.network_opponent(blue.RUN_TEAM or "blue", blue.ALG)
+
+    def blue_controller(self):
+        """Return the controller that plays blue on FSMAllySMAX (see fsm_ally_env.py), built once:
+        the FSM, the teacher network (run RUN_ID in .blue_env; newest if unset) or the heuristic."""
+        if self._blue_controller is not None:
+            return self._blue_controller
+        cfg, blue = self.sim_config, self.blue.model_config
+        if self.blue_kind == "fsm":
+            controller = self.blue_fsm()
+        elif self.blue_kind == "heuristic":
+            controller = HeuristicController(attack_mode=cfg.ENV_KWARGS.get("attack_mode", "closest"),
+                                             shoot=cfg.ENV_KWARGS.get("enemy_shoots", True))
+            print("Blue team: SMAX's scripted policy (heuristic)")
+        else:
+            if blue.ALG not in RED_TRAINABLE or (blue.RUN_TEAM or "blue") != "blue":
+                raise NotImplementedError(
+                    f"Red can train against a blue teacher trained with {', '.join(RED_TRAINABLE)} "
+                    f"(RUN_TEAM=blue), not {blue.ALG} trained as {blue.RUN_TEAM}"
+                )
+            # Built for the blue units of the plain SMAX environment on this map, as in evaluation.
+            env = make("SMAX", scenario=map_name_to_scenario(cfg.MAP_NAME), **self._smax_kwargs())
+            blue_policy_cfg = PolicyConfiguration.for_alg(blue.ALG, "blue").train_config(cfg.model_dump())
+            policy = self.blue.load_policy(env, blue_policy_cfg, cfg.MAP_NAME, run_id=blue.RUN_ID,
+                                           greedy=True, run_team="blue")
+            controller = TeacherController(policy, self.blue.run_dir)
+            print(f"Blue team: teacher network {self.blue.run_dir}")
+        self._blue_controller = controller
+        return controller
 
     def fsm_opponent(self) -> str:
         """Return the name of the blue FSM red trains against, e.g. blue-qmix-fsm-h5o4."""
@@ -124,7 +174,7 @@ class Simulation:
             self.red_policy_config = PolicyConfiguration.for_alg(red_cfg.ALG, red_cfg.RUN_TEAM or "blue")
         return self.red_policy_config.train_config(self.sim_config.model_dump())
 
-    def make_env(self, train: bool = False):
+    def make_env(self, train: bool = False, evaluation: bool = False):
         """Return the SMAX environment described by the simulation settings.
 
         With the heuristic enemy, ENV_NAME (HeuristicEnemySMAX), which hides the enemy team. With a
@@ -134,33 +184,43 @@ class Simulation:
         Args:
             train: True for the learner's training environment. Only then does red, against the blue
                 FSM, receive RED_APPROACH_SHAPING; evaluation always uses the unshaped game.
+            evaluation: True for evaluate(); only then does EVAL_MAX_STEPS replace the time limit.
         """
         cfg = self.sim_config
-        kwargs = {k: v for k, v in cfg.ENV_KWARGS.items() if k not in ("attack_mode", "enemy_shoots")}
-        if self.red_training and not self.blue_is_network:
+        kwargs = self._smax_kwargs()
+        env_kwargs = dict(cfg.ENV_KWARGS)
+        if evaluation and cfg.EVAL_MAX_STEPS:
+            kwargs["max_steps"] = env_kwargs["max_steps"] = cfg.EVAL_MAX_STEPS
+        # Red trains against any blue on FSMAllySMAX. It is evaluated there against the FSM or the
+        # heuristic; against a blue network, on the two-team environment (as before the oracle
+        # baseline existed), so that every evaluation against a teacher uses the same runner.
+        if self.red_training and (train or not self.blue_is_network):
             shaping = cfg.RED_APPROACH_SHAPING if train else 0.0
             gamma = self.train_config().get("GAMMA", 0.99)
-            return FSMAllySMAX(self.blue_fsm(), shaping=shaping, gamma=gamma,
+            return FSMAllySMAX(self.blue_controller(), shaping=shaping, gamma=gamma,
                                scenario=map_name_to_scenario(cfg.MAP_NAME), **kwargs)
         if self.red_training:  # red evaluated against a trained blue network
             return make("SMAX", scenario=map_name_to_scenario(cfg.MAP_NAME), **kwargs)
         if not self.red.is_learned:
-            return make(cfg.ENV_NAME, scenario=map_name_to_scenario(cfg.MAP_NAME), **cfg.ENV_KWARGS)
+            return make(cfg.ENV_NAME, scenario=map_name_to_scenario(cfg.MAP_NAME), **env_kwargs)
         return make("SMAX", scenario=map_name_to_scenario(cfg.MAP_NAME), **kwargs)
+
+    def _smax_kwargs(self) -> dict:
+        """ENV_KWARGS for the two-team SMAX environment, without the heuristic-only settings."""
+        return {k: v for k, v in self.sim_config.ENV_KWARGS.items() if k not in ("attack_mode", "enemy_shoots")}
 
     @property
     def blue_is_network(self) -> bool:
         """True if, with TRAIN_TEAM=red_team, blue is a trained network (.blue_env ALG=vdn etc., run
-        from RUN_ID and RUN_TEAM) rather than the FSM. Red can then only be evaluated."""
-        return self.blue.model_config.ALG not in ("fsm", "heuristic")
+        from RUN_ID and RUN_TEAM) rather than the FSM or the heuristic."""
+        return self.blue_kind == "network"
 
     def blue_fsm(self) -> JaxMMNFSM:
         """Return the FSM that plays blue when red learns (FSM_PATH in .blue_env, with ALG=fsm)."""
         blue = self.blue.model_config
         if blue.ALG != "fsm" or not blue.FSM_PATH:
             raise ValueError(
-                "TRAIN_TEAM=red_team trains red against an extracted FSM playing blue: set ALG=fsm "
-                "and FSM_PATH=<student folder or _qbn.pt> in .blue_env"
+                "An FSM playing blue needs ALG=fsm and FSM_PATH=<student folder or _qbn.pt> in .blue_env"
             )
         if self._blue_fsm is None:
             self._blue_fsm = JaxMMNFSM(blue.FSM_PATH)
@@ -409,10 +469,8 @@ class Simulation:
         # Opponent name, recorded in the summary and replays and used for eval_vs_<opponent>:
         # blue-qmix (teacher network), red-vdn (network trained as red), blue-qmix-fsm-h5o4 (FSM).
         red_cfg, blue_cfg = self.red.model_config, self.blue.model_config
-        if blue_net:
-            enemy_alg = run_dirs.network_opponent(blue_cfg.RUN_TEAM or "blue", blue_cfg.ALG)
-        elif self.red_training:
-            enemy_alg = self.fsm_opponent()
+        if self.red_training:
+            enemy_alg = self.red_opponent()
         elif loaded_enemy and red_cfg.ALG == "fsm":
             enemy_alg = run_dirs.fsm_opponent(run_dirs.student_dir_of(red_cfg.FSM_PATH)) \
                 if red_cfg.FSM_PATH and run_dirs.student_dir_of(red_cfg.FSM_PATH) else "fsm"
@@ -420,21 +478,27 @@ class Simulation:
             enemy_alg = run_dirs.network_opponent(red_cfg.RUN_TEAM or "blue", red_cfg.ALG)
         else:
             enemy_alg = "heuristic"
-        # Red against a blue FSM other than its training opponent (the vs-<opponent> of its folder).
-        other_fsm = self.red_training and not blue_net and \
-            run_dirs.parse_path(run_dir).get("opponent") != enemy_alg
         # <run>/eval holds the evaluation against the run's own opponent (read by distillation and the
-        # viewer); evaluations against other opponents are stored separately.
-        eval_dir = run_dir / run_dirs.eval_folder(enemy_alg if loaded_enemy or blue_net or other_fsm else None)
+        # viewer); evaluations against other opponents are stored separately. For red, the own
+        # opponent is the vs-<opponent> of its folder (the FSM, the teacher or the heuristic).
+        if self.red_training:
+            other = run_dirs.parse_path(run_dir).get("opponent") != enemy_alg
+        else:
+            other = loaded_enemy
+        eval_dir = run_dir / run_dirs.eval_folder(enemy_alg if other else None)
+        if cfg.EVAL_MAX_STEPS:
+            # A different time limit is a different game: kept apart from the default evaluation.
+            eval_dir = eval_dir.with_name(f"{eval_dir.name}_steps{cfg.EVAL_MAX_STEPS}")
         eval_dir.mkdir(parents=True, exist_ok=True)
         if blue_net:
-            print(f"Evaluating red run {run_dir} against the blue {self.blue.model_config.ALG} network")
+            print(f"Evaluating red run {run_dir} against the blue {self.blue.model_config.ALG} network "
+                  f"(results in {eval_dir.name}/)")
         elif self.red_training:
-            print(f"Evaluating red run {run_dir} against the blue FSM {enemy_alg} (results in {eval_dir.name}/)")
+            print(f"Evaluating red run {run_dir} against blue {enemy_alg} (results in {eval_dir.name}/)")
         else:
             print(f"Evaluating run {run_dir} against the {enemy_alg} enemy")
 
-        env = self.make_env()
+        env = self.make_env(evaluation=True)
         if self.red_training:
             # Red's trained network on FSMAllySMAX, whose agents are the red units.
             policy = self.red.load_policy(
@@ -495,12 +559,13 @@ class Simulation:
 
         summary = {
             "run_id": run_dir.name, "alg": alg, "team": cfg.TRAIN_TEAM, "enemy": enemy_alg,
-            **({"blue_fsm": run_dirs.display_path(self.blue_fsm().path)} if self.red_training and not blue_net else {}),
+            **({"blue_fsm": run_dirs.display_path(self.blue_fsm().path)} if self.red_training and self.blue_kind == "fsm" else {}),
             **({"enemy_run": run_dirs.display_path(self.red.run_dir)} if loaded_enemy and self.red.run_dir else {}),
             **({"opponent_run": run_dirs.display_path(self.blue.run_dir)} if blue_net else {}),
             "map": cfg.MAP_NAME,
             "started": started, "finished": run_dirs.now(),
             "episodes": cfg.EPISODES, "seed": cfg.SEED, "greedy": cfg.GREEDY,
+            "max_steps": int(env.max_steps),
             "wins": wins, "win_rate": wins / cfg.EPISODES,
             "mean_return": float(np.mean(returns)), "mean_episode_length": float(np.mean(lengths)),
             "replays": min(cfg.REPLAY_EPISODES, cfg.EPISODES),
@@ -527,7 +592,8 @@ class Simulation:
         legacy weights imported into a new run."""
         cfg = self.sim_config
         alg = self.learner.model_config.ALG
-        opponent = self.fsm_opponent() if self.red_training and not self.blue_is_network else None
+        # Against a blue network, the newest red run against any opponent (unless RUN_ID is set).
+        opponent = self.red_opponent() if self.red_training and not self.blue_is_network else None
         run_dir = run_dirs.find_run(cfg.MAP_NAME, self.learner_team, alg, cfg.RUN_ID, opponent=opponent)
         if run_dir is None and not self.red_training:
             run_dir = run_dirs.import_legacy_run(cfg.MAP_NAME, alg)
@@ -541,14 +607,10 @@ class Simulation:
 
         Writes <run>/run.json and train/{weights.safetensors, metrics.csv}, where the run is
         output/<MAP>/blue/<ALG>/<time>[_<RUN_LABEL>] or, for red,
-        output/<MAP>/red/<ALG>/vs-<blue FSM>/<time>[_<RUN_LABEL>] (see run_dirs.py).
+        output/<MAP>/red/<ALG>/vs-<blue>/<time>[_<RUN_LABEL>], where <blue> is the FSM, the teacher
+        or the heuristic (see red_opponent and run_dirs.py).
         """
         if self.red_training:
-            if self.blue_is_network:
-                raise NotImplementedError(
-                    "Red trains against the blue FSM only (ALG=fsm and FSM_PATH in .blue_env). With a "
-                    "trained blue network in .blue_env, set TRAIN=False to evaluate red against it."
-                )
             if self.red.model_config.ALG not in RED_TRAINABLE:
                 raise NotImplementedError(
                     f"The red team can be trained with {', '.join(RED_TRAINABLE)} (ALG in .red_env), "
@@ -561,16 +623,22 @@ class Simulation:
             )
         cfg = self.sim_config
         alg = self.learner.model_config.ALG
+        if self.red_training:
+            self.blue_controller()  # load blue (and, for a teacher, its run folder) before the run starts
         run_dir = run_dirs.create_run_directory(
             cfg.MAP_NAME, self.learner_team, alg, cfg.RUN_LABEL,
-            opponent=self.fsm_opponent() if self.red_training else None,
+            opponent=self.red_opponent() if self.red_training else None,
         )
         print(f"Run folder: {run_dir}")
 
         run_dirs.write_run_json(run_dir, {
             "map": cfg.MAP_NAME, "alg": alg, "team": cfg.TRAIN_TEAM, "label": cfg.RUN_LABEL,
             "status": "training", "started": run_dirs.now(), "jaxmarl_commit": run_dirs.jaxmarl_commit(),
-            **({"blue_fsm": run_dirs.display_path(self.blue_fsm().path)} if self.red_training else {}),
+            **({"blue_opponent": self.red_opponent()} if self.red_training else {}),
+            **({"blue_fsm": run_dirs.display_path(self.blue_fsm().path)}
+               if self.red_training and self.blue_kind == "fsm" else {}),
+            **({"blue_run": run_dirs.display_path(self.blue.run_dir)}
+               if self.red_training and self.blue_kind == "network" else {}),
             # Policy settings file the run was trained with (e.g. policy/policy_config/envs/vdn/.red_vdn_env).
             **({"policy_env_file": run_dirs.display_path(self.policy_config.source)} if self.policy_config.source else {}),
             "config": self.train_config(),
@@ -582,6 +650,7 @@ class Simulation:
             raise
         run_dirs.write_run_json(run_dir, {
             "status": "trained", "finished": run_dirs.now(), "final_win_rate": final_win_rate,
+            **(self.trainer.best or {}),
         })
         return run_dir
 

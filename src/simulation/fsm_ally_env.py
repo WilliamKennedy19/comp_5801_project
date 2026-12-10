@@ -1,8 +1,15 @@
-"""SMAX with the blue team controlled by an extracted FSM, for training the red team against it.
+"""SMAX with the blue team controlled by a fixed policy, for training the red team against it.
 
-The blue team (SMAX allies) is controlled by a finite-state machine extracted with METHOD=qbn and
-QBN_MMN=True (fsm_distillation/mmn.py). The red team (SMAX enemies) is exposed as the environment's
-agents, so JaxMARL's trainers learn red exactly as they learn blue against the heuristic.
+The blue team (SMAX allies) is controlled by one of three controllers, all compiled into the
+training loop:
+
+    JaxMMNFSM            an FSM extracted with METHOD=qbn and QBN_MMN=True (fsm_distillation/mmn.py)
+    TeacherController    the trained teacher network itself (red "oracle" baseline)
+    HeuristicController  SMAX's scripted policy, playing blue (red "naive" baseline): attack the
+                         closest enemy in range, otherwise advance
+
+The red team (SMAX enemies) is exposed as the environment's agents, so JaxMARL's trainers learn red
+exactly as they learn blue against the heuristic.
 
 The FSM runs as its Moore machine network (MMN), ported to JAX so that it can be part of the
 compiled training loop. This is the same machine as the extracted table, which only lists the
@@ -24,6 +31,7 @@ import jax
 import jax.numpy as jnp
 from flax.struct import dataclass
 from jaxmarl.environments.multi_agent_env import MultiAgentEnv
+from jaxmarl.environments.smax.heuristic_enemy import create_heuristic_policy, get_heuristic_policy_initial_state
 from jaxmarl.environments.smax.smax_env import SMAX
 from jaxmarl.wrappers.baselines import SMAXLogEnvState, SMAXLogWrapper
 
@@ -115,9 +123,20 @@ class JaxMMNFSM:
         n = jnp.tanh(in_ + r * hn)
         return (1 - z) * n + z * h
 
+    # Blue controller interface (see FSMAllySMAX): needs_key, bind, initial_state, act.
+    needs_key = False
+
+    def bind(self, smax: SMAX):
+        """Called once by FSMAllySMAX with its SMAX environment; the FSM needs nothing from it."""
+
     def initial_state(self, n_units: int) -> jax.Array:
         """Return each unit's start state, the code of the teacher's zero memory: (n_units, latent)."""
         return self._encode("h", jnp.zeros((n_units, self.hidden_dim)))
+
+    def act(self, env: "FSMAllySMAX", state, smax_state, key):
+        """Return (next FSM states, actions) for the blue units in smax_state."""
+        x, avail, _ = env.teacher_inputs(smax_state)
+        return self.step(state, x, avail)
 
     def step(self, state, obs, avail):
         """Advance the FSM by one step for every unit.
@@ -141,14 +160,66 @@ class JaxMMNFSM:
         return nxt, jnp.argmax(q, axis=-1).astype(jnp.int32)
 
 
+class TeacherController:
+    """Blue controlled by its trained teacher network (iql, vdn or qmix), for the red oracle
+    baseline. policy is the teacher's policy.RNNQPolicy, built for the blue units of an SMAX
+    environment on the same map; its state is the GRU memory of each unit."""
+
+    needs_key = False
+
+    def __init__(self, policy, run_dir):
+        self.policy = policy
+        self.run_dir = run_dir
+
+    def bind(self, smax: SMAX):
+        pass
+
+    def initial_state(self, n_units: int):
+        return self.policy._init_hstate
+
+    def act(self, env: "FSMAllySMAX", state, smax_state, key):
+        x, avail, alive = env.teacher_inputs(smax_state)
+        # As in training and in the two-team evaluation: a dead unit's done flag is set, which
+        # resets its memory; its action is ignored by SMAX.
+        state, actions = self.policy._act(state, x, ~alive, avail, key)
+        return state, actions.astype(jnp.int32)
+
+
+class HeuristicController:
+    """Blue controlled by SMAX's scripted policy (heuristic_enemy.create_heuristic_policy with
+    team 0), for the red naive baseline: each unit attacks an enemy in range (the closest, with
+    attack_mode="closest"), and otherwise moves towards a visible enemy or the enemy's half."""
+
+    needs_key = True
+
+    def __init__(self, attack_mode: str = "closest", shoot: bool = True):
+        self.attack_mode = attack_mode
+        self.shoot = shoot
+        self.policy = None
+
+    def bind(self, smax: SMAX):
+        self.policy = create_heuristic_policy(smax, 0, shoot=self.shoot, attack_mode=self.attack_mode)
+
+    def initial_state(self, n_units: int):
+        return jax.tree.map(lambda *xs: jnp.stack(xs), *([get_heuristic_policy_initial_state()] * n_units))
+
+    def act(self, env: "FSMAllySMAX", state, smax_state, key):
+        # The heuristic reads the unit-list observation, as HeuristicEnemySMAX gives the red team.
+        obs = env._env.get_obs_unit_list(smax_state)
+        x = jnp.stack([obs[a] for a in env.ally_agents])
+        actions, state = jax.vmap(self.policy)(jax.random.split(key, env.num_allies), state, x)
+        return state, actions.astype(jnp.int32)
+
+
 @dataclass
 class State:
-    state: ...       # SMAX state
-    fsm_state: ...   # FSM state code of each blue unit, (num_allies, latent)
+    state: ...        # SMAX state
+    blue_state: ...   # the blue controller's state: FSM state codes, GRU memory or heuristic state
 
 
 class FSMAllySMAX(MultiAgentEnv):
-    """SMAX in which the FSM controls blue (allies) and the agents are red (enemies).
+    """SMAX in which a fixed controller (an FSM, the teacher or the heuristic; see the module
+    docstring) plays blue (allies) and the agents are red (enemies).
 
     Same interface as HeuristicEnemySMAX with the roles reversed: observations, actions, rewards
     and dones belong to the red units. "SMAX" in the class name makes JaxMARL's CTRolloutManager
@@ -163,9 +234,10 @@ class FSMAllySMAX(MultiAgentEnv):
     policy is unchanged (Ng, Harada & Russell, 1999). gamma must equal the learner's discount factor.
     """
 
-    def __init__(self, fsm: JaxMMNFSM, shaping: float = 0.0, gamma: float = 0.99, **env_kwargs):
+    def __init__(self, blue, shaping: float = 0.0, gamma: float = 0.99, **env_kwargs):
         self._env = SMAX(**env_kwargs)
-        self.fsm = fsm
+        self.blue = blue
+        blue.bind(self._env)
         self.shaping = float(shaping)
         self.gamma = float(gamma)
         self.num_allies = self._env.num_allies
@@ -180,9 +252,10 @@ class FSMAllySMAX(MultiAgentEnv):
 
         # The FSM expects its teacher's input format: the observation plus a one-hot unit ID.
         expected = self._env.observation_spaces[self.ally_agents[0]].shape[0] + self.num_allies
-        if fsm.obs_dim != expected or fsm.n_actions != self._env.action_spaces[self.ally_agents[0]].n:
+        if isinstance(blue, JaxMMNFSM) and (
+                blue.obs_dim != expected or blue.n_actions != self._env.action_spaces[self.ally_agents[0]].n):
             raise ValueError(
-                f"The FSM {fsm.path} expects observations of size {fsm.obs_dim} and {fsm.n_actions} "
+                f"The FSM {blue.path} expects observations of size {blue.obs_dim} and {blue.n_actions} "
                 f"actions, but blue's are {expected} and {self._env.action_spaces[self.ally_agents[0]].n} "
                 "on this map. Use the map (and ENV_KWARGS) the FSM was extracted on."
             )
@@ -199,18 +272,23 @@ class FSMAllySMAX(MultiAgentEnv):
     @partial(jax.jit, static_argnums=(0,))
     def reset(self, key):
         obs, state = self._env.reset(key)
-        return self._red_obs(obs), State(state=state, fsm_state=self.fsm.initial_state(self.num_allies))
+        return self._red_obs(obs), State(state=state, blue_state=self.blue.initial_state(self.num_allies))
 
-    def blue_actions(self, state: State):
-        """Return the FSM step for the blue units in this state: (next FSM states, actions)."""
-        smax_state = state.state
+    def teacher_inputs(self, smax_state):
+        """Return the blue units' inputs in the teacher's format: (observations plus one-hot unit
+        ID, zeros for dead units, as in CTRolloutManager during training; legal-action masks;
+        alive flags)."""
         obs = self._env.get_obs(smax_state)
         avail = self._env.get_avail_actions(smax_state)
+        alive = smax_state.unit_alive[: self.num_allies]
         x = jnp.stack([obs[a].ravel() for a in self.ally_agents])
         x = jnp.concatenate([x, self._ally_ids], axis=-1)
-        # As in CTRolloutManager during training: dead units observe zeros.
-        x = jnp.where(smax_state.unit_alive[: self.num_allies, None], x, 0.0)
-        return self.fsm.step(state.fsm_state, x, jnp.stack([avail[a] for a in self.ally_agents]))
+        x = jnp.where(alive[:, None], x, 0.0)
+        return x, jnp.stack([avail[a] for a in self.ally_agents]), alive
+
+    def blue_actions(self, state: State, key=None):
+        """Return the blue controller's step in this state: (next controller state, actions)."""
+        return self.blue.act(self, state.blue_state, state.state, key)
 
     def potential(self, smax_state) -> jax.Array:
         """Return the shaping potential phi(s): -shaping * mean distance (surviving red to nearest
@@ -226,7 +304,11 @@ class FSMAllySMAX(MultiAgentEnv):
 
     @partial(jax.jit, static_argnums=(0,))
     def step_env(self, key, state: State, actions):
-        fsm_state, blue = self.blue_actions(state)
+        key_blue = None
+        if self.blue.needs_key:
+            # Only the heuristic is stochastic; the FSM and the teacher leave the key unchanged.
+            key, key_blue = jax.random.split(key)
+        blue_state, blue = self.blue_actions(state, key_blue)
         red = jnp.array([actions[a] for a in self.agents]).astype(jnp.int32)
         movement, attack = self._env._decode_discrete_actions(jnp.concatenate([blue, red]))
         obs, smax_state, rewards, dones, infos = self._env.step_env_no_decode(
@@ -245,7 +327,7 @@ class FSMAllySMAX(MultiAgentEnv):
         infos = {**infos, "red_won": jnp.full((self.num_agents,), red_won, dtype=jnp.float32)}
         return (
             self._red_obs(obs),
-            State(state=smax_state, fsm_state=fsm_state),
+            State(state=smax_state, blue_state=blue_state),
             red_rewards,
             red_dones,
             infos,

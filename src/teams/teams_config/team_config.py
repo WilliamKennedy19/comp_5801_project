@@ -13,7 +13,8 @@ class TeamConfiguration(BaseSettings):
     # Side of the battle.
     TEAM: Literal["blue_team", "red_team"] = "blue_team"
     # Controlling policy: an algorithm (ippo, iql, vdn, qmix, pqn_vdn, transf_qmix, shaq), "fsm",
-    # or "heuristic" (red only: SMAX's built-in policy).
+    # or "heuristic" (SMAX's built-in policy: red's default; blue only as red's opponent, the naive
+    # baseline).
     ALG: str = "vdn"
     # Run whose weights are loaded, by folder name; unset: the newest run with weights. When this
     # team is the learner, the run is selected by RUN_ID in .sim_env instead.

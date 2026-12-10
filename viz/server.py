@@ -6,7 +6,8 @@ It only reads files; it does not train or run SMAX. Start it from the repository
 
 Folder layout (defined in src/run_dirs.py):
     output/<map>/blue/<alg>/<run>/                  teachers
-    output/<map>/red/<alg>/vs-<opponent>/<run>/     red runs, e.g. vs-blue-qmix-fsm-h5o4
+    output/<map>/red/<alg>/vs-<opponent>/<run>/     red runs, e.g. vs-blue-qmix-fsm-h5o4 (FSM),
+                                                    vs-blue-qmix (teacher, oracle), vs-blue-heuristic (naive)
     <run>/  run.json, train/{weights.safetensors, metrics.csv},
             eval/{summary.json, demos.npz, expert_ep*.json}, eval_vs_<opponent>/ (as eval/),
             students/<kind>/<student>/{<method>_<alg>_<map>*, <method>_ep*.json}
@@ -112,7 +113,10 @@ def other_evals(run: Path) -> list[dict]:
     for d in sorted(run.glob("eval_vs_*")):
         s = read_json(d / "summary.json")
         if s:
-            out.append({"opponent": d.name.removeprefix("eval_vs_"), "folder": rel(d),
+            # Evaluations with EVAL_MAX_STEPS are in eval_vs_<opponent>_steps<N>/; max_steps is
+            # recorded in summaries saved since that setting existed (default 100).
+            out.append({"opponent": s.get("enemy") or d.name.removeprefix("eval_vs_"), "folder": rel(d),
+                        "max_steps": s.get("max_steps", 100),
                         "win_rate": s.get("win_rate"), "episodes": s.get("episodes"),
                         "mean_length": s.get("mean_episode_length"),
                         "opponent_run": s.get("opponent_run") or s.get("enemy_run")})
@@ -201,6 +205,8 @@ def expert_entries() -> list[dict]:
             "eval_mean_return": summary.get("mean_return"),
             "eval_mean_length": summary.get("mean_episode_length"),
             "opponent_fsm": fsm_ref(info.get("blue_fsm") or summary.get("blue_fsm")) if red else None,
+            # Red oracle baseline: the teacher run red trained against (run.json "blue_run").
+            "opponent_run": info.get("blue_run") if red else None,
             "config": info.get("config"),
         })
     for weights in sorted(LEGACY_EXPERT_DIR.glob("*.safetensors")) if LEGACY_EXPERT_DIR.exists() else []:
@@ -309,7 +315,8 @@ def students():
             m = read_json(folder / f"{stem}_metrics.json")
             g.update({"final": m.get("final") or {}, "bc": m.get("bc", []), "dagger": m.get("dagger", []),
                       "settings": m.get("settings", {}), "discovery": m.get("discovery", []),
-                      "qbn_dagger": m.get("qbn_dagger", []), "history": m.get("history", [])})
+                      "qbn_dagger": m.get("qbn_dagger", []), "history": m.get("history", []),
+                      "init_from": m.get("init_from")})
             if not g["final"] and g["has_fsm"]:
                 g["final"] = read_json(folder / f"{stem}_fsm.json").get("metrics", {})
             out.append(g)

@@ -64,11 +64,6 @@
       <p class="note"><strong>Agreement</strong>: how often the student picks the expert's action on held-out expert episodes, choosing only among legal actions
         (for the FSM, <em>closed-loop</em>: it tracks its own state from observations alone).
         <strong>Win rate</strong>: the student playing SMAX alone. Agreement measures imitation; win rate measures whether the imitation works.</p></div>
-    <div class="grid2">
-      <div class="card"><h3>BC: agreement per epoch</h3><div id="chart-bc" class="chart"></div></div>
-      <div class="card"><h3>DAgger: student win rate per round</h3><div id="chart-dagger" class="chart"></div>
-        <p class="note">While β &gt; 0 some actions still come from the expert, so early rounds measure a mix.</p></div>
-    </div>
 
   <div class="card" id="history-card"><h3>Training history</h3>
     <div class="row-controls">
@@ -134,7 +129,7 @@
           counting draws as red wins). A learned red team above it plays the FSM better than the heuristic does.</p></div>
       <div class="card"><h3>Red episode return during training <span class="tag">smoothed</span></h3><div id="chart-red-returns" class="chart"></div></div>
     </div>
-    <div class="card"><h3>Red evaluation win rate: FSM vs teacher</h3><div id="chart-red-eval" class="chart"></div>
+    <div class="card"><h3>Red evaluation win rate: training opponent vs teacher</h3><div id="chart-red-eval" class="chart"></div>
       <p class="note">Final greedy evaluation of each run selected with <b>Plot</b>. Solid: against the FSM it trained on. Light: against the teacher that
         FSM was distilled from (only an evaluation against that exact teacher run counts). The difference is the transfer gap.
         Error bars are 95% Wilson intervals over the evaluation episodes, <b>not</b> variation between training seeds.</p></div>

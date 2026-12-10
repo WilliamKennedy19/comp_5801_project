@@ -2,7 +2,9 @@
 
     output/<MAP>/
         blue/<ALG>/<run>/                       teacher: blue trained against the heuristic red team
-        red/<ALG>/vs-<opponent>/<run>/          red trained against a blue FSM, e.g. vs-blue-qmix-fsm-h5o4
+        red/<ALG>/vs-<opponent>/<run>/          red trained against a fixed blue: an FSM (vs-blue-qmix-fsm-h5o4),
+                                                the teacher network (vs-blue-qmix, the oracle baseline) or
+                                                SMAX's scripted policy (vs-blue-heuristic, the naive baseline)
 
     <run>/
         run.json                 config, status, timings, final training win rate
@@ -10,7 +12,7 @@
             weights.safetensors  the agent network
             metrics.csv          per-update training metrics
         eval/                    simulation.py (EVALUATE=True), against the run's own opponent
-                                 (blue: the heuristic; red: the FSM it trained against)
+                                 (blue: the heuristic; red: the blue it trained against)
             summary.json         win rate, returns, episode lengths
             demos.npz            demonstrations (used by distillation for teachers)
             expert_ep<i>.json    replays for the viewer
@@ -46,6 +48,8 @@ RUN_FOLDERS = ["train", "eval", "students"]
 TEAMS = ("blue", "red")
 
 WEIGHTS = "train/weights.safetensors"
+# Final parameters when the run's weights are the best test checkpoint (KEEP_BEST_WEIGHTS).
+WEIGHTS_FINAL = "train/weights_final.safetensors"
 TRAIN_METRICS = "train/metrics.csv"
 DEMOS = "eval/demos.npz"
 STUDENTS = "students"

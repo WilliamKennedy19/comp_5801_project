@@ -14,19 +14,26 @@ TEAM=blue_team
 #   transf_qmix  transformer agents and mixer
 #   shaq         Shapley-value credit assignment
 #   fsm          an extracted FSM (FSM_PATH); used as red's opponent
-# With TRAIN_TEAM=red_team, blue is red's opponent: fsm (training or evaluation) or a trained
-# network (evaluation only, TRAIN=False, with RUN_ID).
-ALG=iql
+#   heuristic    SMAX's scripted policy (attack the closest enemy in range, otherwise advance);
+#                red's opponent only
+# With TRAIN_TEAM=red_team, blue is red's opponent, for training or evaluation:
+#   fsm               red trained against the FSM (runs in red/<ALG>/vs-blue-<ALG>-fsm-h<H>o<O>/)
+#   iql, vdn, qmix    the teacher network RUN_ID: the "oracle" baseline (vs-blue-<ALG>/)
+#   heuristic         the "naive" baseline (vs-blue-heuristic/)
+# Red evaluated against an opponent other than its own (TRAIN=False, RUN_ID in .sim_env) is saved
+# in <run>/eval_vs_<opponent>/, e.g. eval_vs_blue-qmix for the teacher.
+ALG=qmix
 
-# Run to load when blue is a trained network playing against red, by folder name in
-# output/<MAP>/blue/<ALG>/ (unset: newest). Ignored when ALG=fsm.
-# RUN_ID=2026-11-26_185017
+# Run to load when blue is a trained network playing against red (training the oracle baseline,
+# or evaluating), by folder name in output/<MAP>/blue/<ALG>/ (unset: newest). Ignored when ALG=fsm
+# or heuristic.
+# Current: the 3m VDN teacher (0.89 vs the heuristic, deadly walls) of FSM_PATH, for evaluating
+# red against the teacher, or training the red oracle (ALG=vdn).
+RUN_ID=2026-11-30_123645
 
 # ALG=fsm: the FSM's student folder (or its _qbn.pt file), relative to src/:
 # output/<MAP>/blue/<ALG>/<run>/students/qbn-h<H>o<O>/<student>. Red runs against it are stored
 # under red/<ALG>/vs-blue-<ALG>-fsm-h<H>o<O>/. Must be an MMN FSM (QBN_MMN=True) for the same map.
-# Current: qbn-h5o4 of 2026-11-26_192414, QMIX teacher on 3m (run 2026-11-26_185017); 0.69 win rate against the heuristic.
-FSM_PATH=output/2s3z/blue/vdn/2026-11-29_223102/students/qbn-h4o5/2026-11-30_083635
-
-# Algorithm whose observation format the policy expects (for an FSM, its teacher's algorithm).
-# OBS_ALG=vdn
+# Current: qbn-h4o5 of 2026-12-06_124717, VDN teacher on 3m (run 2026-12-04_125420); action weight 0.5,
+# temperature 0.7, 5 DAgger rounds (best: round 5); 32 states, 0.807 win rate against the heuristic.
+FSM_PATH=output/2s3z/blue/qmix/2026-11-30_123645/students/qbn-h4o5/2026-12-06_081501_koul-features-dagger

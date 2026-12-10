@@ -49,9 +49,18 @@ class SimulationConfiguration(BaseSettings):
     # run with trained weights. Distillation uses EXPERT_RUN in .fsm_env instead.
     RUN_ID: str | None = None
 
+    # Save the parameters with the best greedy test win rate during training (IQL, VDN, QMIX) as
+    # train/weights.safetensors, and the final parameters as train/weights_final.safetensors.
+    # False = save the final parameters only.
+    KEEP_BEST_WEIGHTS: bool = True
+
     # Evaluation
     GREEDY: bool = True
     EPISODES: int = 50
+    # SMAX's time limit (max_steps) for evaluation games only; None = the environment's default
+    # (100), as in training and distillation. Evaluations with a limit are saved in
+    # <eval folder>_steps<N>/, so they do not replace those with the default limit.
+    EVAL_MAX_STEPS: int | None = None
     # Save demonstrations to <run>/eval/demos.npz.
     SAVE_DEMOS: bool = True
     # Number of episodes saved as replays (<run>/eval/expert_ep<i>.json); 0 = none.

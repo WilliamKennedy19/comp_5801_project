@@ -166,6 +166,72 @@ function hbars(container, items, { color = "var(--s1)", valueFmt = fmt.pct1 } = 
   });
 }
 
+/** 95% Wilson score interval of a proportion p observed over n trials, as [low, high]. */
+function wilson(p, n, z = 1.96) {
+  const d = 1 + z * z / n, mid = (p + z * z / (2 * n)) / d;
+  const half = z / d * Math.sqrt(p * (1 - p) / n + z * z / (4 * n * n));
+  return [Math.max(0, mid - half), Math.min(1, mid + half)];
+}
+
+/**
+ * Win-rate bars with 95% Wilson intervals over episodes.
+ * groups: [{label, sub, color, bars: [{name, p, n, light}]}]  (p null: not evaluated; light: tinted fill)
+ * opts: {yLabel, height, empty, keys: [{name, light}]}
+ */
+function winRateBars(container, groups, opts = {}) {
+  container.innerHTML = "";
+  if (!groups.length) {
+    container.innerHTML = `<div class="empty">${opts.empty || "No evaluations yet."}</div>`;
+    return;
+  }
+  const fill = (color, light) => `fill:${color};fill-opacity:${light ? 0.3 : 1};stroke:${color};stroke-width:${light ? 1.5 : 0}`;
+  const keys = opts.keys || [];
+  container.insertAdjacentHTML("beforeend", `<div class="legend">${keys.map(k =>
+    `<span><svg width="12" height="12" style="display:inline-block;vertical-align:-1px;margin-right:5px"><rect x="1" y="1" width="10" height="10" rx="2" style="${fill("var(--text-2)", k.light)}"/></svg>${k.name}</span>`).join("")}
+    <span>I-bar: 95% CI over episodes</span></div>`);
+  const scroll = document.createElement("div");
+  scroll.style.overflowX = "auto";
+  container.appendChild(scroll);
+
+  const m = { l: 44, r: 14, t: 22, b: 40 }, H = opts.height || 280;
+  const perGroup = Math.max(...groups.map(g => g.bars.length));
+  const W = Math.max(container.clientWidth, m.l + m.r + groups.length * Math.max(120, perGroup * 62));
+  const svg = svgEl("svg", { width: W, height: H, viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": opts.yLabel || "evaluation win rate" }, scroll);
+  const py = v => H - m.b - v * (H - m.t - m.b);
+  const axis = svgEl("g", { class: "axis" }, svg);
+  for (const t of [0, 0.25, 0.5, 0.75, 1]) {
+    svgEl("line", { x1: m.l, x2: W - m.r, y1: py(t), y2: py(t), class: t ? "gridline" : "" }, axis);
+    svgEl("text", { x: m.l - 6, y: py(t) + 4, "text-anchor": "end" }, axis).textContent = fmt.pct(t);
+  }
+
+  const gw = (W - m.l - m.r) / groups.length, gap = 14, bw = Math.min(46, (gw - 24) / perGroup - gap);
+  const text = (x, y, s, style) => { svgEl("text", { x, y, "text-anchor": "middle", style }, svg).textContent = s; };
+  groups.forEach((g, i) => {
+    const cx = m.l + gw * (i + 0.5), x0 = cx - (g.bars.length * (bw + gap) - gap) / 2;
+    text(cx, H - m.b + 16, g.label, "fill:var(--text);font-size:12px;font-weight:600");
+    text(cx, H - m.b + 31, g.sub, "fill:var(--text-2);font-size:11px");
+    g.bars.forEach((b, k) => {
+      const x = x0 + k * (bw + gap), mid = x + bw / 2;
+      if (b.p == null || !b.n) {
+        text(mid, py(0) - 18, "not", "fill:var(--text-3);font-size:11px");
+        text(mid, py(0) - 6, "evaluated", "fill:var(--text-3);font-size:11px");
+        return;
+      }
+      const [lo, hi] = wilson(b.p, b.n);
+      svgEl("rect", { x, y: py(b.p), width: bw, height: py(0) - py(b.p), style: fill(g.color, b.light) }, svg);
+      svgEl("path", { d: `M${mid},${py(lo)}V${py(hi)}M${mid - 6},${py(lo)}h12M${mid - 6},${py(hi)}h12`, fill: "none",
+        style: "stroke:var(--text);stroke-width:1.5" }, svg);
+      text(mid, py(hi) - 6, fmt.pct1(b.p), "fill:var(--text);font-size:11.5px");
+      const hit = svgEl("rect", { x: x - gap / 2, y: m.t, width: bw + gap, height: H - m.t - m.b, fill: "transparent" }, svg);
+      hit.addEventListener("mousemove", ev => tooltip.show(`<div class="t-head">${g.label} · ${g.sub}</div>
+        <div class="t-row"><span>${b.name}</span><span>${fmt.pct1(b.p)}</span></div>
+        <div class="t-row"><span>95% CI</span><span>${fmt.pct1(lo)} – ${fmt.pct1(hi)}</span></div>
+        <div class="t-row"><span>wins</span><span>${Math.round(b.p * b.n)} / ${b.n} episodes</span></div>`, ev.clientX, ev.clientY));
+      hit.addEventListener("mouseleave", () => tooltip.hide());
+    });
+  });
+}
+
 /**
  * Training-history chart: one x timeline split into shaded phases, with two y-axes.
  * phases: [{label, x0, x1}]

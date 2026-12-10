@@ -8,7 +8,8 @@ QL_NUM_ENVS=16
 
 # Steps collected per environment before each update.
 QL_NUM_STEPS=64
-TOTAL_TIMESTEPS=50000000
+# Matches the 3m red QMIX oracle (run 2026-12-06_112103) and FSM-trained red QMIX (2026-12-06_000929).
+TOTAL_TIMESTEPS=2000000
 
 # Replay buffer capacity, in rollouts of QL_NUM_STEPS steps, and rollouts per gradient step.
 # The buffer is the main GPU memory cost (about 0.7 GiB per 1000 on 5m_vs_6m).
@@ -19,15 +20,15 @@ QL_BUFFER_BATCH_SIZE=32
 QL_HIDDEN_SIZE=512
 
 # QMIX only: mixer embedding size, hypernetwork hidden size and initial weight scale.
-QL_MIXER_EMBEDDING_DIM=32
-QL_MIXER_HYPERNET_HIDDEN_DIM=64
+QL_MIXER_EMBEDDING_DIM=64
+QL_MIXER_HYPERNET_HIDDEN_DIM=256
 QL_MIXER_INIT_SCALE=0.1
 
 # Epsilon-greedy exploration, decayed from START to FINISH over the first EPS_DECAY fraction of
 # updates. Was: 0.3
 QL_EPS_START=1.0
 QL_EPS_FINISH=0.05
-QL_EPS_DECAY=0.1
+QL_EPS_DECAY=0.2
 
 # Adam learning rate and linear decay. Was: 0.0003 / True
 QL_LR=0.0001

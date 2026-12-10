@@ -7,7 +7,7 @@
 # Teacher run folder, relative to src/ (src/output/... and absolute paths are also accepted):
 # output/<MAP>/blue/<ALG>/<run>. Its eval/demos.npz, weights and run.json are used, and students
 # are saved in its students/ folder. Unset: the newest teacher with weights and demonstrations.
-EXPERT_RUN=output/2s3z/blue/vdn/2026-11-29_223102
+EXPERT_RUN=output/3m/blue/qmix/2026-12-04_133653
 
 # ---------------------------------------------------------------------------
 # Student network
@@ -19,31 +19,29 @@ BC_HIDDEN_SIZES=[128, 128]
 # ---------------------------------------------------------------------------
 # Method
 # ---------------------------------------------------------------------------
-# bc      behaviour cloning on the saved demonstrations, then BC_EVAL_EPISODES solo episodes
-# dagger  BC, then DAGGER_ROUNDS rounds: the student plays (mixed with the teacher), the teacher
-#         labels every state reached, and the student is retrained on all data. Corrects drift
-#         into states absent from the demonstrations; runs the JAX teacher alongside PyTorch.
+#
 # tree    the DAgger loop with a decision-tree student (VIPER-style); saves if/then rules
 # qbn     extracts a finite-state machine from the teacher's GRU memory with quantised
 #         bottleneck networks (Koul et al., 2019); requires demonstrations with hidden states
-METHOD=qbn
+METHOD=tree
 # Students are saved to <run>/students/<kind>/<YYYY-MM-DD_HHMMSS>[_<STUDENT_LABEL>]/, where kind is
 # qbn-h<QBN_HIDDEN_LATENT>o<QBN_OBS_LATENT>, tree-d<TREE_MAX_DEPTH>, bc or dagger. Optional label.
-STUDENT_LABEL=
+STUDENT_LABEL=baseline
 
 # ---------------------------------------------------------------------------
-# BC optimisation
+# Decision tree (METHOD=tree): the memoryless baseline from the proposal
 # ---------------------------------------------------------------------------
-# Passes over the demonstrations.
-BC_EPOCHS=300
-# Demonstration rows per gradient step.
-BC_BATCH_SIZE=512
-# Adam learning rate.
-BC_LR=0.01
-# Entropy bonus; higher values keep the action distribution less peaked.
-BC_ENT_WEIGHT=0.001
-# L2 penalty on the student's weights.
-BC_L2_WEIGHT=0.0
+# Fitted to the demonstrations, then DAGGER_ROUNDS rounds: the tree plays DAGGER_EPISODES_PER_ROUND
+# games (each unit follows the teacher with probability beta, decreasing to 0 over
+# DAGGER_BETA_RAMPDOWN rounds), the teacher labels every step, and the tree is refitted on all data.
+# Same depth and leaf size as the earlier 3m VDN trees (tree-d40).
+TREE_MAX_DEPTH=40
+TREE_MIN_SAMPLES_LEAF=20
+DAGGER_ROUNDS=10
+DAGGER_EPISODES_PER_ROUND=20
+DAGGER_BETA_RAMPDOWN=5
+# Solo games for the final win rate; 300, as FSM_EVAL_EPISODES for the FSMs.
+DAGGER_EVAL_EPISODES=300
 
 # ---------------------------------------------------------------------------
 # Evaluation
@@ -55,34 +53,11 @@ SEED=0
 BC_EVAL_EPISODES=20
 
 # ---------------------------------------------------------------------------
-# DAgger (METHOD=dagger or tree)
-# ---------------------------------------------------------------------------
-# Rounds of collection, aggregation and retraining.
-DAGGER_ROUNDS=5
-# Episodes per round.
-DAGGER_EPISODES_PER_ROUND=20
-# BC epochs on the aggregated data after each round.
-DAGGER_EPOCHS_PER_ROUND=20
-# Probability that the teacher acts (beta) decreases linearly from 1 to 0 over this many rounds
-# (0 = the student acts from the first round).
-DAGGER_BETA_RAMPDOWN=5
-# Solo episodes for the final win rate.
-DAGGER_EVAL_EPISODES=20
-
-# ---------------------------------------------------------------------------
-# Decision tree (METHOD=tree)
-# ---------------------------------------------------------------------------
-# Maximum depth (comment out for unlimited) and minimum rows per leaf. Shallower trees with larger
-# leaves give fewer, more readable rules.
-TREE_MAX_DEPTH=40
-TREE_MIN_SAMPLES_LEAF=20
-
-# ---------------------------------------------------------------------------
 # QBN finite-state machine (METHOD=qbn)
 # ---------------------------------------------------------------------------
 # Ternary bottleneck units for the hidden state and the observation (up to 3^k states or symbols).
 # More units are more faithful but give larger machines and more unseen (state, symbol) pairs.
-QBN_HIDDEN_LATENT=5
+QBN_HIDDEN_LATENT=4
 QBN_OBS_LATENT=5
 # Activation rounded to -1, 0 or +1 in both QBNs:
 #   tanh  tanh(x)
@@ -127,6 +102,10 @@ QBN_FINETUNE_LR=0.0003
 # and an epoch that produces non-finite weights is reverted.
 QBN_MAX_GRAD_NORM=1.0
 
+# ---------------------------------------------------------------------------
+# QBN DAgger Fine-Tuning optimization
+# ---------------------------------------------------------------------------
+
 # QBN DAgger (QBN_MMN=True; 0 rounds = off), after fine-tuning. Each round the MMN plays
 # QBN_DAGGER_EPISODES_PER_ROUND games (each unit follows the teacher with probability beta,
 # decreasing from 1 to 0 over QBN_DAGGER_BETA_RAMPDOWN rounds), the teacher labels every step, and
@@ -138,12 +117,20 @@ QBN_DAGGER_EPOCHS_PER_ROUND=10
 QBN_DAGGER_BETA_RAMPDOWN=3
 # Learning rate for QBN DAgger (unset = QBN_FINETUNE_LR). One Adam optimiser is shared by all
 # rounds; a lower rate reduces swings between rounds.
-QBN_DAGGER_LR=0.0001
+QBN_DAGGER_LR=0.00003
 # Solo games after each round for the per-round win rate (0 = skip); the same games every round.
 QBN_DAGGER_EVAL_EPISODES=100
 
 # Extract the FSM from the round with the best solo win rate rather than the last round.
 QBN_DAGGER_KEEP_BEST=True
+
+# Start from an earlier MMN student of this teacher, skipping QBN training and fine-tuning: its
+# student folder (or a checkpoint in it), relative to src/. A folder uses <stem>_finetuned.pt if
+# present (DAgger from round 1), otherwise the final <stem>_qbn.pt (DAgger continues after its last
+# round). The source's seed, validation split and QBN settings replace those in this file. Unset =
+# train from scratch. Students saved before this setting existed can be continued, but without
+# their earlier DAgger games or optimiser state.
+QBN_MMN_INIT=
 
 # Merge states that rank actions identically and have equivalent transitions.
 QBN_MINIMISE=True

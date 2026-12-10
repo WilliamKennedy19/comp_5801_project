@@ -122,6 +122,12 @@ class FSMDistillationConfiguration(BaseSettings):
     # Restore the MMN from the round with the best solo win rate before extraction, rather than
     # the last round. Requires QBN_DAGGER_EVAL_EPISODES > 0.
     QBN_DAGGER_KEEP_BEST: bool = True
+    # Start from an earlier MMN student of the same teacher (QBN_MMN=True), skipping QBN training
+    # and fine-tuning: its student folder, or one of its checkpoints, relative to src/. A folder
+    # uses its <stem>_finetuned.pt if present (DAgger from round 1), otherwise its final
+    # <stem>_qbn.pt (DAgger continues after its last round). The source's seed, validation split
+    # and QBN settings replace those set here. None = train from scratch.
+    QBN_MMN_INIT: str | None = None
     # Merge states that rank actions identically and have equivalent transitions.
     QBN_MINIMISE: bool = True
     # Solo episodes for the FSM's win rate (0 = skip).

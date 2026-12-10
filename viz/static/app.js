@@ -20,6 +20,8 @@ const state = {
   policy: { expert: null, student: null, highlight: null },  // expertKey, student id, state/leaf from a replay
   distillMap: null,  // map chosen at the top of the Distillation tab
   distillOpen: new Set(),  // "<map>|<alg>" rows expanded in the Students table
+  distillKids: new Set(),  // student ids whose continued students are shown
+  distillKinds: new Set(),  // "<map>|<alg>|<teacher run>|<kind>" size groups expanded in the Students table
   distillTeacher: {},  // "<map>|<alg>" -> the teacher run whose sub-tab is selected in that row
   red: [], redMap: null,
   redPlotted: new Set(),  // red run ids shown in the red team's charts
@@ -174,9 +176,21 @@ function smooth(ys) {
 const evalOrder = list => list.slice().sort((a, b) => algRank(a.alg) - algRank(b.alg) || a.alg.localeCompare(b.alg)
   || (a.run_id ?? "").localeCompare(b.run_id ?? ""));
 const shortTime = t => (prettyTime(t) ?? "").replace(/(\d\d:\d\d):\d\d/, "$1");
-/** A red run's evaluation against its FSM's teacher: the opponent must be the run the FSM was distilled from. */
-const teacherEval = e => (e.other_evals || []).find(o => e.opponent_fsm?.run_id && o.opponent_run
-  && o.opponent === `blue-${e.opponent_fsm.alg}` && o.opponent_run.replace(/\/+$/, "").endsWith(`/${e.opponent_fsm.run_id}`));
+const TEACHER_OPP = /^blue-(iql|vdn|qmix)$/;
+/** A red run's evaluation against a blue teacher network, as {win_rate, episodes}:
+ *  - trained against an FSM: against the teacher the FSM was distilled from;
+ *  - oracle (trained against the teacher): its own evaluation;
+ *  - naive (trained against the scripted blue): its newest evaluation against a teacher. */
+function teacherEval(e) {
+  // Only evaluations with the default time limit (100 steps); EVAL_MAX_STEPS ones are listed apart.
+  const others = (e.other_evals || []).filter(o => (o.max_steps ?? 100) === 100);
+  if (e.opponent_fsm?.run_id) return others.find(o => o.opponent_run && o.opponent === `blue-${e.opponent_fsm.alg}`
+    && o.opponent_run.replace(/\/+$/, "").endsWith(`/${e.opponent_fsm.run_id}`));
+  if (TEACHER_OPP.test(e.opponent)) return e.eval_win_rate == null ? null : { win_rate: e.eval_win_rate, episodes: e.eval_episodes };
+  return others.filter(o => TEACHER_OPP.test(o.opponent)).at(-1);
+}
+/** What a red run trained against: "FSM", "oracle" (the teacher) or "naive" (the scripted blue). */
+const redBaseline = e => e.opponent === "blue-heuristic" ? "naive" : TEACHER_OPP.test(e.opponent) ? "oracle" : "FSM";
 
 async function renderBlueCharts() {
   if (!state.blueMap || !$("#tab-blue").classList.contains("active")) return;
@@ -196,19 +210,20 @@ async function renderBlueCharts() {
 }
 
 // ---------------------------------------------------------------------------
-// Stage 4: red team trained against a blue FSM (TRAIN_TEAM=red_team)
+// Stage 4: red team trained against a blue FSM, the teacher (oracle) or the scripted blue (naive)
 // ---------------------------------------------------------------------------
 
 /** Format an opponent name: "blue-qmix-fsm-h5o4" -> "blue QMIX FSM (h5o4)", "blue-qmix" ->
  *  "blue QMIX network", "red-vdn" -> "VDN trained as red". Older names are also accepted. */
 function opponentLabel(o) {
   if (!o || o === "heuristic") return "heuristic";
+  if (o === "blue-heuristic") return "scripted blue (naive)";
   if (o === "fsm") return "the blue FSM";
   const m = /^(blue|red)[-_](.+?)(?:-fsm-(.+))?$/.exec(o);
   if (!m) return o;
   const [, team, alg, fsm] = m;
   if (fsm) return `${team} ${ALG_LABEL(alg)} FSM (${fsm})`;
-  return team === "red" ? `${ALG_LABEL(alg)} trained as red` : `${team} ${ALG_LABEL(alg)} network`;
+  return team === "red" ? `${ALG_LABEL(alg)} trained as red` : `${team} ${ALG_LABEL(alg)} teacher`;
 }
 const redRuns = map => state.red.filter(e => e.map === map);
 const redColor = e => `var(--s${redRuns(e.map).indexOf(e) % 8 + 1})`;
@@ -237,13 +252,15 @@ function renderRed() {
   const redCols = [
     { label: "Plot", get: e => e.metrics ? `<input type="checkbox" data-redplot="${e.id}" ${state.redPlotted.has(e.id) ? "checked" : ""} aria-label="plot ${e.alg} ${e.run_id}">` : "" },
     { label: "Run", get: e => `<i class="swatch" style="background:${redColor(e)}"></i>${prettyTime(e.run_id)}${e.status && e.status !== "trained" ? ` <span class="tag">${e.status}</span>` : ""}` },
-    { label: "Against", get: e => fsmLabel(e.opponent_fsm) },
+    { label: "Against", get: e => e.opponent_fsm ? fsmLabel(e.opponent_fsm)
+        : redBaseline(e) === "oracle" ? `teacher (oracle)${e.opponent_run ? ` · ${prettyTime(e.opponent_run.split("/").filter(Boolean).at(-1))}` : ""}`
+        : redBaseline(e) === "naive" ? "scripted blue (naive)" : opponentLabel(e.opponent) },
     { label: "Final win rate", num: true, get: e => pct(e.final_win_rate) },
     { label: "Best", num: true, get: e => pct(e.best_win_rate) },
     { label: "Evaluated", num: true, get: e => e.eval_win_rate == null ? "—" : `${pct(e.eval_win_rate)} <span class="n">/${e.eval_episodes} ep</span>` },
     { label: "Mean length", num: true, get: e => e.eval_mean_length == null ? "—" : e.eval_mean_length.toFixed(1) },
     { label: "Vs other opponents", get: e => (e.other_evals || []).map(o =>
-        `<span style="white-space:normal"><b>${pct(o.win_rate)}</b> vs ${opponentLabel(o.opponent)}</span>`).join("<br>") || "—" },
+        `<span style="white-space:normal"><b>${pct(o.win_rate)}</b> vs ${opponentLabel(o.opponent)}${o.max_steps && o.max_steps !== 100 ? ` <span class="tag">${o.max_steps} steps</span>` : ""}</span>`).join("<br>") || "—" },
     { label: "Env steps", num: true, get: e => e.env_steps ? fmt.compact(e.env_steps) : "—" },
   ];
   // One row per red algorithm, with a sub-tab per FSM opponent (its vs-<opponent> folder).
@@ -251,7 +268,7 @@ function renderRed() {
     (alg, list) => {
       const opps = new Set(list.map(e => e.opponent)).size;
       return `<span class="expert-name">${ALG_LABEL(alg)}</span>
-        <span class="expert-run">${opps} FSM opponent${opps > 1 ? "s" : ""}</span>
+        <span class="expert-run">${opps} opponent${opps > 1 ? "s" : ""}</span>
         <span class="expert-methods">${list.some(e => state.redPlotted.has(e.id)) ? `<span class="tag">${list.filter(e => state.redPlotted.has(e.id)).length} plotted</span>` : ""}</span>
         <span class="expert-count">${list.length} run${list.length > 1 ? "s" : ""}</span>
         <span class="expert-best">${bestOf(list)}</span>`;
@@ -304,11 +321,12 @@ async function renderRedCharts() {
   const all = redRuns(state.redMap), shown = all.filter(e => e.metrics && state.redPlotted.has(e.id));
   winRateBars($("#chart-red-eval"), evalOrder(shown).filter(e => e.eval_win_rate != null || teacherEval(e)).map(e => {
     const t = teacherEval(e);
-    return { label: `${ALG_LABEL(e.alg)} vs ${e.opponent_fsm ? `${ALG_LABEL(e.opponent_fsm.alg)} ${e.opponent_fsm.kind ?? ""}`.trim() : "FSM"}`,
+    const against = e.opponent_fsm ? `${ALG_LABEL(e.opponent_fsm.alg)} ${e.opponent_fsm.kind ?? ""}`.trim() : redBaseline(e);
+    return { label: `${ALG_LABEL(e.alg)} vs ${against}`,
       sub: shortTime(e.run_id), color: redColor(e),
-      bars: [{ name: "vs FSM (student)", p: e.eval_win_rate, n: e.eval_episodes },
+      bars: [{ name: "vs training opponent", p: e.eval_win_rate, n: e.eval_episodes },
         { name: "vs teacher", p: t?.win_rate, n: t?.episodes, light: true }] };
-  }), { yLabel: "red evaluation win rate", keys: [{ name: "vs FSM (student)" }, { name: "vs teacher", light: true }],
+  }), { yLabel: "red evaluation win rate", keys: [{ name: "vs training opponent" }, { name: "vs teacher", light: true }],
     empty: shown.length ? "None of the plotted runs has been evaluated yet." : "Tick <b>Plot</b> on a run above." });
   const curves = await Promise.all(shown.map(e => metricsCache[e.metrics] ??= api(`/api/metrics?path=${encodeURIComponent(e.metrics)}`)));
   const name = e => shown.length > 1 ? `${ALG_LABEL(e.alg)} · ${prettyTime(e.run_id)}` : ALG_LABEL(e.alg);
@@ -350,6 +368,30 @@ function prettyTime(t) {
 }
 const studentPretty = g => prettyTime(studentTime(g));
 const studentName = g => studentTime(g) ? `${g.kind ? g.kind + " · " : ""}${studentPretty(g)}` : "older, unversioned";
+
+// A QBN student extracted from another student's fine-tuned MMN (<stem>_finetuned.pt) without
+// DAgger: the pre-DAgger FSM of that student.
+const isPreDagger = g => g.method === "qbn" && !(g.settings?.QBN_DAGGER_ROUNDS > 0)
+  && !!g.init_from && !g.init_from.rounds_done;
+/** The MMN a QBN student's FSM was extracted from: { kind: "ft" | "dagger" | "raw", text, title },
+ *  or null for other methods. With QBN_DAGGER_KEEP_BEST the FSM comes from the best round, which
+ *  may be round 0 (the fine-tuned MMN, but extracted from the demonstrations and DAgger games). */
+function qbnStage(g) {
+  if (g.method !== "qbn") return null;
+  const s = g.settings ?? {}, f = g.final ?? {};
+  if (s.QBN_DAGGER_ROUNDS > 0) {
+    const last = Math.max(0, ...(g.qbn_dagger ?? []).map(r => r.round));
+    const best = f.qbn_dagger_best_round ?? last;
+    return best === 0
+      ? { kind: "dagger", text: `DAgger · best round 0 of ${last}`, title: "No DAgger round beat the fine-tuned MMN alone, so the FSM is the fine-tuned MMN's, extracted from the demonstrations and the DAgger games." }
+      : { kind: "dagger", text: `DAgger · round ${best} of ${last}`, title: "FSM extracted from the MMN after this QBN DAgger round, from the demonstrations and the DAgger games." };
+  }
+  if (g.init_from?.rounds_done)
+    return { kind: "dagger", text: `DAgger · round ${g.init_from.rounds_done} (copied)`, title: "FSM re-extracted from a DAgger-trained MMN without further rounds." };
+  if (s.QBN_FINETUNE_EPOCHS > 0 || g.init_from)
+    return { kind: "ft", text: "Fine-tuned · pre-DAgger", title: "FSM extracted from the fine-tuned MMN, from the demonstrations only (no DAgger)." };
+  return { kind: "raw", text: "QBNs only", title: "FSM extracted from the MMN without fine-tuning or DAgger." };
+}
 
 // The teacher a student was distilled from: its run (or the legacy folder), algorithm and map.
 const expertKey = g => `${g.run_id ?? "legacy"}|${g.alg}|${g.map}`;
@@ -410,14 +452,27 @@ async function renderDistill() {
   // One collapsible row per algorithm (initially closed), with a sub-tab per teacher run showing
   // that teacher's students.
   const studentCols = [
-    { label: "Method", get: g => `<span class="pill m-${g.method}">${g.method}</span>` },
     { label: "Student", get: g => studentTime(g)
-        ? `<span title="${g.dir}">${g.kind ? `<b>${g.kind}</b> · ` : ""}${studentPretty(g)}</span>`
+        ? `<span title="${g.dir}">${studentPretty(g)}</span>`
+          + (g.init_from ? ` <span class="tag" title="Loaded ${g.init_from.source}/${g.init_from.file}">${isPreDagger(g) ? "fine-tuned MMN of" : "continued from"} ${prettyTime(g.init_from.source.split("/").pop())}${g.init_from.rounds_done ? `, after round ${g.init_from.rounds_done}` : ""}</span>` : "")
         : `<span class="tag" title="Saved before each distillation got its own folder">unversioned</span>` },
+    // QBN students: the MMN the FSM was extracted from (qbnStage).
+    { label: "Stage", get: g => {
+        const st = qbnStage(g);
+        return st ? `<span class="tag stage-${st.kind}" title="${st.title}">${st.text}</span>` : "";
+      } },
     { label: "Agreement", num: true, get: g => g.method === "qbn"
         ? (g.final?.closed_loop_accuracy != null ? `${pct(g.final.closed_loop_accuracy)} <span class="tag">closed-loop</span>` : "—")
         : pct(g.final?.masked_accuracy) },
     { label: "Illegal rate", num: true, get: g => pct(g.final?.illegal_rate) },
+    // QBN students: the MMN's solo win rate before DAgger (round 0 of RESULTS["qbn_dagger"]), over
+    // QBN_DAGGER_EVAL_EPISODES games.
+    { label: "Alone before DAgger", num: true, get: g => {
+        if (g.method !== "qbn") return "";
+        const w = g.qbn_dagger?.[0]?.alone_win_rate;
+        return w == null ? `<span class="tag">—</span>`
+          : `${pct(w)} <span class="n">/${g.settings?.QBN_DAGGER_EVAL_EPISODES ?? "?"} ep</span>`;
+      } },
     { label: "Win rate alone", num: true, get: g => g.final?.win_rate == null ? `<span class="tag">not played</span>` :
         `${pct(g.final.win_rate)} <span class="n">/${g.final.eval_episodes ?? g.settings?.FSM_EVAL_EPISODES ?? "?"} ep</span>` },
     { label: "Size", get: g => sizes[g.id] },
@@ -433,6 +488,57 @@ async function renderDistill() {
         ? `<button class="btn" data-open="${g.id}" data-kind="${g.has_fsm ? "fsm" : "tree"}">View ${g.has_fsm ? "FSM" : "tree"}</button>`
         : (g.final && Object.keys(g.final).length ? "" : `<span class="tag" title="Saved before metrics were recorded">no metrics file</span>`) },
   ];
+  // Students grouped by QBN size (kind, e.g. qbn-h5o5: QBN_HIDDEN_LATENT and QBN_OBS_LATENT), one
+  // collapsible header row per size, newest first. Within a size, students continued from an earlier
+  // student (QBN_MMN_INIT, metrics "init_from") are listed in a collapsible group under the original
+  // student, not as rows of their own. Chains (continued from a continued student) are grouped under
+  // the first student of the chain. A student whose source is not shown is listed normally.
+  // groupKey identifies the table (map, algorithm and teacher run), so open groups are remembered.
+  const studentTable = (list, groupKey) => {
+    const byDir = new Map(list.map(g => [g.dir, g]));
+    const root = g => {
+      const seen = new Set([g]);
+      while (g.init_from && byDir.has(g.init_from.source) && !seen.has(byDir.get(g.init_from.source))) {
+        g = byDir.get(g.init_from.source);
+        seen.add(g);
+      }
+      return g;
+    };
+    const kids = new Map();
+    for (const g of list) {
+      const r = root(g);
+      if (r !== g) (kids.get(r.id) ?? kids.set(r.id, []).get(r.id)).push(g);
+    }
+    const cols = [{ label: "", get: g => {
+      const k = kids.get(g.id) ?? [];
+      if (!k.length) return "";
+      const pre = k.filter(isPreDagger).length, more = k.length - pre;
+      const text = [pre && `${pre} pre-DAgger`, more && `${more} DAgger`].filter(Boolean).join(" · ");
+      return `<button class="kid-toggle" data-kids="${g.id}" aria-expanded="${state.distillKids.has(g.id)}"
+        title="Students started from this one with QBN_MMN_INIT">${state.distillKids.has(g.id) ? "▾" : "▸"} ${text}</button>`;
+    } }, ...studentCols];
+    const cells = g => cols.map(c => `<td class="${c.num ? "num" : ""}">${c.get(g) ?? "—"}</td>`).join("");
+    const byTime = (a, b) => (studentTime(a) ?? "").localeCompare(studentTime(b) ?? "");
+
+    const kinds = new Map();
+    for (const g of list) (kinds.get(g.kind) ?? kinds.set(g.kind, []).get(g.kind)).push(g);
+    const newest = g => g.map(studentTime).sort().pop() ?? "";
+    const groups = [...kinds.entries()].sort((a, b) => newest(b[1]).localeCompare(newest(a[1])));
+    const rows = groups.map(([kind, members]) => {
+      const gk = `${groupKey}|${kind}`, open = state.distillKinds.has(gk);
+      const wins = members.map(g => g.final?.win_rate).filter(w => w != null);
+      const header = `<tr class="kind-row"><td colspan="${cols.length}"><button class="kind-toggle" data-kind-group="${gk}"
+        aria-expanded="${open}">${open ? "▾" : "▸"} <b>${kind ?? "unversioned"}</b></button>
+        <span class="n">${members.length} student${members.length > 1 ? "s" : ""}</span>
+        ${wins.length ? `<span class="n">· best win ${pct(Math.max(...wins))}</span>` : ""}</td></tr>`;
+      const fsmRows = members.filter(g => root(g) === g).sort(byTime).reverse().map(g =>
+        `<tr data-group="${gk}" ${open ? "" : "hidden"}>${cells(g)}</tr>` + (kids.get(g.id) ?? []).sort(byTime).map(k =>
+          `<tr class="kid-row" data-group="${gk}" data-parent="${g.id}" ${open && state.distillKids.has(g.id) ? "" : "hidden"}>${cells(k)}</tr>`).join(""));
+      return header + fsmRows.join("");
+    });
+    return `<div class="table-wrap"><table><thead><tr>${cols.map(c => `<th class="${c.num ? "num" : ""}">${c.label}</th>`).join("")}</tr></thead>
+      <tbody>${rows.join("")}</tbody></table></div>`;
+  };
   // Algorithms with students on this map (others are hidden).
   const algs = [...new Set(s.map(g => g.alg))].sort((a, b) => algRank(a) - algRank(b) || a.localeCompare(b));
   const algRow = alg => {
@@ -453,6 +559,25 @@ async function renderDistill() {
         title="${best.length ? `best win ${pct(Math.max(...best))}` : ""}">${run === "legacy" ? "legacy folder" : prettyTime(run)}
         <span class="n">· ${n} student${n > 1 ? "s" : ""}</span></button>`;
     }).join("");
+    // The selected teacher's stats, shown once above its students: evaluation (eval/summary.json),
+    // training (greedy test win rate in train/metrics.csv) and run information (run.json).
+    const t = state.experts.find(e => e.map === state.distillMap && e.alg === alg && e.run_id === picked);
+    const num = (v, d = 2) => v == null ? "—" : (+v).toFixed(d);
+    const item = (label, value) => `<span class="ti"><span class="tl">${label}</span> ${value}</span>`;
+    const teacherLine = !t ? `<div class="teacher-stats"><span class="tag">teacher run not found</span></div>`
+      : `<div class="teacher-stats">
+        <span class="tg">Evaluation</span>
+        ${t.eval_win_rate == null ? `<span class="tag">not evaluated</span>`
+          : item("win", `<b>${pct(t.eval_win_rate)}</b> <span class="n">/${t.eval_episodes ?? "?"} ep</span>`)
+            + item("return", num(t.eval_mean_return)) + item("length", num(t.eval_mean_length, 1))}
+        <span class="tg">Training</span>
+        ${item(`final ${t.win_rate_kind ?? "win"}`, pct(t.final_win_rate))}${item("best", pct(t.best_win_rate))}
+        ${item("env steps", t.env_steps == null ? "—" : (+t.env_steps).toLocaleString())}
+        <span class="tg">Run</span>
+        ${t.label ? item("label", t.label) : ""}${item("status", t.status ?? "—")}
+        ${item("finished", t.finished ? prettyTime(t.finished.replace(/[-:]/g, "").replace("T", "_")) : "—")}
+        ${item("demos", t.demos ? "yes" : "none")}
+      </div>`;
     const sorted = list.filter(g => teacherOf(g) === picked)
       .sort((a, b) => (studentTime(b) ?? "").localeCompare(studentTime(a) ?? ""));
     return `<details class="expert-row" data-key="${key}" ${state.distillOpen.has(key) ? "open" : ""}>
@@ -464,7 +589,8 @@ async function renderDistill() {
         <span class="expert-best">${wins.length ? `best win ${pct(Math.max(...wins))}` : ""}</span>
       </summary>
       <div class="teacher-tabs"><label>Teacher run</label><div class="seg">${tabs}</div></div>
-      ${table(studentCols, sorted)}
+      ${teacherLine}
+      ${studentTable(sorted, `${key}|${picked}`)}
     </details>`;
   };
   const box = $("#students-table");
@@ -477,6 +603,29 @@ async function renderDistill() {
   }));
   box.querySelectorAll("[data-open]").forEach(b =>
     b.addEventListener("click", () => openPolicy(b.dataset.open, b.dataset.kind, null)));
+  // Show or hide a size group, or the continued students under a student. Choices are kept across
+  // re-renders; a continued student is shown only when both its size group and its source are open.
+  const flip = (set, id, b) => {
+    const open = !set.has(id);
+    open ? set.add(id) : set.delete(id);
+    b.setAttribute("aria-expanded", open);
+    b.firstChild.textContent = b.firstChild.textContent.replace(/^[▸▾]/, open ? "▾" : "▸");
+  };
+  box.querySelectorAll("[data-kind-group]").forEach(b => b.addEventListener("click", () => {
+    const gk = b.dataset.kindGroup;
+    flip(state.distillKinds, gk, b);
+    b.closest("tbody").querySelectorAll("tr[data-group]").forEach(r => {
+      if (r.dataset.group !== gk) return;
+      r.hidden = !state.distillKinds.has(gk) || (r.dataset.parent != null && !state.distillKids.has(r.dataset.parent));
+    });
+  }));
+  box.querySelectorAll("[data-kids]").forEach(b => b.addEventListener("click", () => {
+    const id = b.dataset.kids;
+    flip(state.distillKids, id, b);
+    b.closest("tbody").querySelectorAll("tr.kid-row").forEach(r => {
+      if (r.dataset.parent === id) r.hidden = !state.distillKids.has(id) || !state.distillKinds.has(r.dataset.group);
+    });
+  }));
 }
 
 // ---- Training history: every saved epoch and round of one student on a single timeline ----
@@ -574,7 +723,7 @@ function renderHistory() {
   sel.onchange = () => { state.histStudent = sel.value; renderHistory(); };
   $("#hist-log").onchange = renderHistory;
   $("#hist-refresh").onclick = async () => {
-    state.students = await api("/api/students").catch(() => state.students);
+    state.students = await api("/api/students").then(qbnOnly).catch(() => state.students);
     renderDistill(); renderDistillCharts();
   };
 
@@ -626,6 +775,8 @@ const QD_METRICS = {
 };
 
 // Students of the map selected at the top of the tab (used by the table and all charts below).
+// Only QBN (FSM) students are shown; bc, dagger and tree students are left out of the viewer.
+const qbnOnly = list => list.filter(g => g.method === "qbn");
 const distillShown = () => state.students.filter(g => g.map === state.distillMap);
 
 function renderDistillCharts() {
@@ -633,15 +784,6 @@ function renderDistillCharts() {
   // Name the algorithm and teacher only when this map has more than one teacher.
   const one = new Set(distillShown().map(expertKey)).size <= 1;
   const label = g => `${g.method}${one ? "" : " · " + ALG_LABEL(g.alg) + (g.run_id ? " · " + g.run_id : "")}${studentTime(g) ? " · " + studentPretty(g) : ""}`;
-  lineChart($("#chart-bc"), distillShown().filter(g => g.bc?.length).map(g => ({
-    name: label(g), color: METHOD_COLOR[g.method], x: g.bc.map(r => r.epoch), y: g.bc.map(r => r.masked_accuracy),
-  })), { xLabel: "epoch", yMin: 0, yMax: 1, yFmt: fmt.pct, xFmt: v => String(Math.round(v)), integerX: true,
-    empty: "No BC history yet. It is saved to <code>&lt;method&gt;_&lt;alg&gt;_&lt;map&gt;_metrics.json</code> when <code>fsm_distillation.py</code> runs." });
-  lineChart($("#chart-dagger"), distillShown().filter(g => g.dagger?.length).map(g => ({
-    name: label(g), color: METHOD_COLOR[g.method], x: g.dagger.map(r => r.round), y: g.dagger.map(r => r.rollout_win_rate),
-  })), { xLabel: "DAgger round", yMin: 0, yMax: 1, yFmt: fmt.pct, xFmt: v => String(Math.round(v)), integerX: true,
-    empty: "No DAgger rounds yet (<code>METHOD=dagger</code> or <code>tree</code>)." });
-
   renderHistory();
 
   // QBN DAgger: one line per qbn student with QBN_DAGGER_ROUNDS > 0; metric selected in the card.
@@ -1460,6 +1602,7 @@ async function init() {
   let runs;
   [runs, state.students, state.replays] = await Promise.all(
     ["/api/experts", "/api/students", "/api/replays"].map(p => api(p).catch(() => [])));
+  state.students = qbnOnly(state.students);
   // Blue teachers (trained against the heuristic) and red runs (trained against a blue FSM).
   state.experts = runs.filter(e => e.team !== "red_team");
   state.red = runs.filter(e => e.team === "red_team");

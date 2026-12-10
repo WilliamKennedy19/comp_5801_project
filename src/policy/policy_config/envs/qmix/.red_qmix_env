@@ -9,7 +9,8 @@ QL_NUM_ENVS=16
 
 # Steps collected per environment before each update.
 QL_NUM_STEPS=64
-TOTAL_TIMESTEPS=10000000
+# Matches red QMIX against the 3m QMIX FSM (run 2026-12-06_000929), for the oracle comparison.
+TOTAL_TIMESTEPS=2000000
 
 # Replay buffer capacity, in rollouts of QL_NUM_STEPS steps, and rollouts per gradient step.
 # The buffer is the main GPU memory cost (about 0.7 GiB per 1000 on 5m_vs_6m).
