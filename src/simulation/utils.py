@@ -77,6 +77,30 @@ def stack_demos(episodes: list[dict]) -> dict[str, np.ndarray]:
     return stacked
 
 
+def death_causes(env, unit_positions, unit_alive) -> dict[str, dict[str, int]]:
+    """Return each team's wall deaths, combat deaths and survivors from a game's final SMAX state.
+
+    SMAX clips movement to the map, kills every unit on the map edge when walls_cause_death is set,
+    and leaves dead units where they died. A dead unit on the edge therefore died at a wall; any
+    other dead unit was killed in combat. A unit killed by an attack in the same world step in which
+    it reached the edge counts as a wall death.
+
+    env: any of the SMAX environments (wrappers store SMAX as env._env).
+    Returns {"blue": {"wall", "combat", "alive"}, "red": {...}}; blue is SMAX's allies.
+    """
+    smax = getattr(env, "_env", env)
+    pos, alive = np.asarray(unit_positions), np.asarray(unit_alive, dtype=bool)
+    at_edge = (pos <= 0.0).any(-1) | (pos >= np.array([smax.map_width, smax.map_height])).any(-1)
+    at_edge &= bool(smax.walls_cause_death)
+    n = int(smax.num_allies)
+    causes = {}
+    for team, units in (("blue", slice(0, n)), ("red", slice(n, None))):
+        dead, wall = ~alive[units], ~alive[units] & at_edge[units]
+        causes[team] = {"wall": int(wall.sum()), "combat": int((dead & ~wall).sum()),
+                        "alive": int(alive[units].sum())}
+    return causes
+
+
 def demo_names(env, demos: dict) -> dict[str, np.ndarray]:
     """Return readable names for the observation features and actions, saved with the demos.
 

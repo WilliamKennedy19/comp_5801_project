@@ -36,7 +36,7 @@ from policy.policy_config.policy_config import ALGORITHMS
 from simulation.fsm_ally_env import FSMAllySMAX, HeuristicController, JaxMMNFSM, TeacherController
 from simulation.simulation_config.simulation_config import SimulationConfiguration
 from simulation.trainer import Trainer
-from simulation.utils import demo_names, stack_demos
+from simulation.utils import death_causes, demo_names, stack_demos
 from teams.team import BlueTeam, RedTeam
 
 
@@ -264,6 +264,10 @@ class Simulation:
 
                 Pass record=[] to also collect replay frames (see replay_export.py). If the student has a
                 "state" attribute (tree leaf or FSM state per unit), it is recorded.
+
+                Pass deaths=[] to append, when the episode ends (including at the time limit, where
+                SMAX does not set done), each team's wall deaths, combat deaths and survivors
+                (utils.death_causes).
         """
         if enemy_policy is not None:
             return self._make_two_team_runner(env, policy, enemy_policy)
@@ -275,7 +279,8 @@ class Simulation:
         avail_fn = jax.jit(env.get_avail_actions)
         final_step = jax.jit(lambda key, state, actions: env.step_env(key, state, actions)[1])
 
-        def run_episode(rng, student=None, beta: float = 1.0, record: list | None = None):
+        def run_episode(rng, student=None, beta: float = 1.0, record: list | None = None,
+                        deaths: list | None = None):
             rng, key_reset = jax.random.split(rng)
             obs, log_state = reset(key_reset)
             policy.reset()
@@ -334,12 +339,21 @@ class Simulation:
                 if dones["__all__"]:
                     # SMAX gives a final-step reward of at least 1.0 only when the allies win.
                     won = float(rewards[env.agents[0]]) >= 1.0
-                    if record is not None:
+                    if record is not None or deaths is not None:
                         # The returned state belongs to the next episode; repeat the step without the
                         # reset (same key split as MultiAgentEnv.step) to obtain the final state.
                         final = final_step(jax.random.split(key_s)[0], state, actions)
+                    if record is not None:
                         record.append(replay_export.frame(env, final.state))
+                    if deaths is not None:
+                        deaths.append(death_causes(env, final.state.unit_positions, final.state.unit_alive))
                     break
+            else:
+                # SMAX tests the time limit before advancing its step count, so a game that reaches
+                # max_steps ends without done; the environment has not reset, so this state is final.
+                if deaths is not None:
+                    final = log_state.env_state.state
+                    deaths.append(death_causes(env, final.unit_positions, final.unit_alive))
 
             demos = {k: np.concatenate(v) for k, v in demos.items()}
             return state_seq, won, ally_return, demos
@@ -373,7 +387,101 @@ class Simulation:
                 x = jnp.where(done[:, None], 0.0, x)
             return x
 
-        def run_episode(rng, student=None, beta: float = 1.0, record: list | None = None):
+        # Compiled path: when both teams are networks, the whole episode runs as one jitted
+        # while_loop, with the same key splits as the loop below, instead of dozens of separate
+        # device calls and host transfers per step. Used without a student and without replays.
+        l_names = enemies if learner == "red" else allies
+        l_policy = enemy_policy if learner == "red" else ally_policy
+        compiled = (ally_policy.jittable and enemy_policy.jittable
+                    and l_policy._init_hstate is not None)
+        n_learner, max_steps = len(l_names), int(env.max_steps)
+
+        def stacked(d, names):
+            return jnp.stack([d[a] for a in names])
+
+        def compiled_episode(rng):
+            rng, key_reset = jax.random.split(rng)
+            obs, state = env.reset(key_reset)
+            ally_done = jnp.zeros((len(allies),), dtype=bool)
+            enemy_done = jnp.zeros((len(enemies),), dtype=bool)
+            # Per-step learner records, filled up to the episode's length.
+            l_done0 = enemy_done if learner == "red" else ally_done
+            l_obs0 = team_obs(obs, l_names, enemy_fmt if learner == "red" else ally_fmt, l_done0)
+            l_avail0 = stacked(env.get_avail_actions(state), l_names)
+            l_hidden0 = jnp.reshape(l_policy._init_hstate, (n_learner, -1))
+            buf = {
+                "obs": jnp.zeros((max_steps,) + l_obs0.shape, l_obs0.dtype),
+                "avail": jnp.zeros((max_steps,) + l_avail0.shape, l_avail0.dtype),
+                "acts": jnp.zeros((max_steps, n_learner), jnp.int32),
+                "hidden": jnp.zeros((max_steps,) + l_hidden0.shape, l_hidden0.dtype),
+                "alive": jnp.zeros((max_steps, n_learner), bool),
+            }
+
+            def body(c):
+                t, rng, obs, state, ally_done, enemy_done, ally_h, enemy_h, ret, _, buf = c
+                rng, key_s, key_pi, key_enemy = jax.random.split(rng, 4)
+                avail = env.get_avail_actions(state)
+                ally_obs = team_obs(obs, allies, ally_fmt, ally_done)
+                enemy_obs = team_obs(obs, enemies, enemy_fmt, enemy_done)
+                ally_avail, enemy_avail = stacked(avail, allies), stacked(avail, enemies)
+                ally_h, action = ally_policy._act(ally_h, ally_obs, ally_done, ally_avail, key_pi)
+                enemy_h, enemy_action = enemy_policy._act(enemy_h, enemy_obs, enemy_done, enemy_avail, key_enemy)
+
+                if learner == "red":
+                    l_done, l_obs, l_avail, l_act, l_h = enemy_done, enemy_obs, enemy_avail, enemy_action, enemy_h
+                else:
+                    l_done, l_obs, l_avail, l_act, l_h = ally_done, ally_obs, ally_avail, action, ally_h
+                buf = {
+                    "obs": buf["obs"].at[t].set(l_obs),
+                    "avail": buf["avail"].at[t].set(l_avail),
+                    "acts": buf["acts"].at[t].set(l_act.astype(jnp.int32)),
+                    "hidden": buf["hidden"].at[t].set(jnp.reshape(l_h, (n_learner, -1))),
+                    "alive": buf["alive"].at[t].set(~l_done),
+                }
+
+                actions = {a: action[j] for j, a in enumerate(allies)}
+                actions.update({a: enemy_action[k] for k, a in enumerate(enemies)})
+                obs, state, rewards, dones, _ = env.step_env(key_s, state, actions)
+                return (t + 1, rng, obs, state, stacked(dones, allies), stacked(dones, enemies),
+                        ally_h, enemy_h, ret + rewards[l_names[0]], dones["__all__"], buf)
+
+            def cond(c):
+                return (c[0] < max_steps) & ~c[9]
+
+            init = (jnp.int32(0), rng, obs, state, ally_done, enemy_done, ally_policy._init_hstate,
+                    enemy_policy._init_hstate, jnp.float32(0.0), jnp.bool_(False), buf)
+            t, _, _, state, _, _, _, _, ret, over, buf = jax.lax.while_loop(cond, body, init)
+            return t, ret, over, state.unit_alive, state.unit_positions, buf
+
+        compiled_episode = jax.jit(compiled_episode)
+
+        def run_compiled(rng, deaths: list | None = None):
+            """run_episode on the compiled path. state_seq is returned as [None] * episode length
+            (only its length is used when no replay is recorded)."""
+            t, ret, over, alive_now, positions, buf = jax.device_get(compiled_episode(rng))
+            if deaths is not None:
+                deaths.append(death_causes(env, positions, alive_now))
+            t = int(t)
+            won = False
+            if over:
+                if learner == "red":
+                    won = not alive_now[:n_allies].any() and bool(alive_now[n_allies:].any())
+                else:
+                    won = not bool(alive_now[n_allies:].any())
+            # Rows of surviving learner units, step by step in agent order, as in the loop below.
+            mask = buf["alive"][:t]
+            steps, agents = np.nonzero(mask)
+            demos = {
+                "obs": buf["obs"][:t][mask], "avail": buf["avail"][:t][mask],
+                "acts": buf["acts"][:t][mask], "hidden": buf["hidden"][:t][mask],
+                "agent": agents.astype(np.int32), "step": steps.astype(np.int32),
+            }
+            return [None] * t, bool(won), float(ret), demos
+
+        def run_episode(rng, student=None, beta: float = 1.0, record: list | None = None,
+                        deaths: list | None = None):
+            if compiled and student is None and record is None:
+                return run_compiled(rng, deaths)
             rng, key_reset = jax.random.split(rng)
             obs, state = reset(key_reset)
             ally_policy.reset()
@@ -438,6 +546,8 @@ class Simulation:
 
                 if dones["__all__"]:
                     alive_now = np.asarray(state.unit_alive)
+                    if deaths is not None:
+                        deaths.append(death_causes(env, state.unit_positions, alive_now))
                     if learner == "red":
                         won = not alive_now[:n_allies].any() and bool(alive_now[n_allies:].any())
                     else:
@@ -445,6 +555,11 @@ class Simulation:
                     if record is not None:
                         record.append(replay_export.frame(env, state))
                     break
+            else:
+                # Time limit reached without done (SMAX tests the limit before advancing its step
+                # count); step_env does not reset, so this state is final.
+                if deaths is not None:
+                    deaths.append(death_causes(env, state.unit_positions, state.unit_alive))
 
             demos = {k: np.concatenate(v) for k, v in demos.items()}
             return state_seq, won, ally_return, demos
@@ -529,11 +644,13 @@ class Simulation:
         print("Compiling the policy and environment; the first episode takes 10-30 s...")
 
         started = run_dirs.now()
-        all_demos, all_won, returns, lengths = [], [], [], []
+        all_demos, all_won, returns, lengths, all_deaths = [], [], [], [], []
         for i, key in enumerate(jax.random.split(jax.random.PRNGKey(cfg.SEED), cfg.EPISODES)):
             # Save the first REPLAY_EPISODES episodes as replays.
             record = [] if i < cfg.REPLAY_EPISODES else None
-            state_seq, won, ally_return, demos = run_episode(key, record=record)
+            deaths = []
+            state_seq, won, ally_return, demos = run_episode(key, record=record, deaths=deaths)
+            all_deaths.append(deaths[0])
             all_demos.append(demos)
             all_won.append(won)
             returns.append(ally_return)
@@ -548,9 +665,12 @@ class Simulation:
                     replay_export.action_names(env),
                 )
 
+            d = deaths[0]
             print(
                 f"episode {i + 1:4d} | steps {len(state_seq):3d} | {'won ' if won else 'lost'} "
-                f"| return {ally_return:.3f} | win_rate so far {np.mean(all_won):.3f}"
+                f"| return {ally_return:.3f} | win_rate so far {np.mean(all_won):.3f} "
+                f"| deaths wall/combat blue {d['blue']['wall']}/{d['blue']['combat']} "
+                f"red {d['red']['wall']}/{d['red']['combat']}"
             )
 
         wins = int(np.sum(all_won))
@@ -568,6 +688,17 @@ class Simulation:
             "max_steps": int(env.max_steps),
             "wins": wins, "win_rate": wins / cfg.EPISODES,
             "mean_return": float(np.mean(returns)), "mean_episode_length": float(np.mean(lengths)),
+            # Games that reached the time limit with units alive on both sides (counted as losses).
+            "games_at_step_limit": sum(d["blue"]["alive"] > 0 and d["red"]["alive"] > 0 for d in all_deaths),
+            # How units died, summed over all games (blue = SMAX allies, red = enemies); see
+            # utils.death_causes. Per-game counts are in demos.npz (episode_<team>_<cause>).
+            "deaths": {
+                team: {
+                    **{cause: sum(d[team][cause] for d in all_deaths) for cause in ("wall", "combat", "alive")},
+                    "games_with_wall_death": sum(d[team]["wall"] > 0 for d in all_deaths),
+                }
+                for team in ("blue", "red")
+            },
             "replays": min(cfg.REPLAY_EPISODES, cfg.EPISODES),
             "demos": bool(cfg.SAVE_DEMOS),
         }
@@ -578,6 +709,9 @@ class Simulation:
             demos_path = eval_dir / Path(run_dirs.DEMOS).name  # demos.npz
             stacked = stack_demos(all_demos)
             stacked["episode_won"] = np.array(all_won)
+            for team in ("blue", "red"):
+                for cause in ("wall", "combat", "alive"):
+                    stacked[f"episode_{team}_{cause}"] = np.array([d[team][cause] for d in all_deaths], dtype=np.int32)
             stacked.update(demo_names(env, stacked))
             np.savez_compressed(demos_path, **stacked)
             print(f"Saved {len(stacked['acts'])} expert (obs, action) pairs to {demos_path}")

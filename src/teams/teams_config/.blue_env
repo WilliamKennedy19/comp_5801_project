@@ -22,18 +22,18 @@ TEAM=blue_team
 #   heuristic         the "naive" baseline (vs-blue-heuristic/)
 # Red evaluated against an opponent other than its own (TRAIN=False, RUN_ID in .sim_env) is saved
 # in <run>/eval_vs_<opponent>/, e.g. eval_vs_blue-qmix for the teacher.
-ALG=qmix
+ALG=vdn
 
 # Run to load when blue is a trained network playing against red (training the oracle baseline,
 # or evaluating), by folder name in output/<MAP>/blue/<ALG>/ (unset: newest). Ignored when ALG=fsm
 # or heuristic.
 # Current: the 3m VDN teacher (0.89 vs the heuristic, deadly walls) of FSM_PATH, for evaluating
 # red against the teacher, or training the red oracle (ALG=vdn).
-RUN_ID=2026-11-30_123645
+RUN_ID=2026-12-04_190428
 
 # ALG=fsm: the FSM's student folder (or its _qbn.pt file), relative to src/:
 # output/<MAP>/blue/<ALG>/<run>/students/qbn-h<H>o<O>/<student>. Red runs against it are stored
 # under red/<ALG>/vs-blue-<ALG>-fsm-h<H>o<O>/. Must be an MMN FSM (QBN_MMN=True) for the same map.
 # Current: qbn-h4o5 of 2026-12-06_124717, VDN teacher on 3m (run 2026-12-04_125420); action weight 0.5,
 # temperature 0.7, 5 DAgger rounds (best: round 5); 32 states, 0.807 win rate against the heuristic.
-FSM_PATH=output/2s3z/blue/qmix/2026-11-30_123645/students/qbn-h4o5/2026-12-06_081501_koul-features-dagger
+FSM_PATH=output/2s3z/blue/qmix/2026-11-30_123645/students/qbn-h4o5/2026-12-06_081501_koul-features-dagger/qbn_qmix_2s3z_qbn.pt

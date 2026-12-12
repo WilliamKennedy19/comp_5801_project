@@ -8,7 +8,7 @@
 # ---------------------------------------------------------------------------
 
 # Matches red IQL and QMIX against the 2s3z QMIX FSM (runs 2026-12-06_085104 and _085052).
-TOTAL_TIMESTEPS=2000000
+TOTAL_TIMESTEPS=3000000
 
 # Parallel environments. Each update collects QL_NUM_ENVS * QL_NUM_STEPS steps, so more
 # environments mean fewer updates for the same TOTAL_TIMESTEPS. Requires
@@ -37,7 +37,7 @@ QL_MIXER_INIT_SCALE=0.1
 # Blue (3M steps): 0.1. Red (5m_vs_6m): 0.5
 QL_EPS_START=1.0
 QL_EPS_FINISH=0.05
-QL_EPS_DECAY=0.1
+QL_EPS_DECAY=0.2
 
 # Adam learning rate and linear decay. Red (5m_vs_6m): 0.0003 / True
 QL_LR=0.0001

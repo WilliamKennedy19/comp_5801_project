@@ -7,7 +7,7 @@
 # Teacher run folder, relative to src/ (src/output/... and absolute paths are also accepted):
 # output/<MAP>/blue/<ALG>/<run>. Its eval/demos.npz, weights and run.json are used, and students
 # are saved in its students/ folder. Unset: the newest teacher with weights and demonstrations.
-EXPERT_RUN=output/3m/blue/qmix/2026-12-04_133653
+EXPERT_RUN=output/2s3z/blue/vdn/2026-11-29_223102
 
 # ---------------------------------------------------------------------------
 # Student network
@@ -23,10 +23,10 @@ BC_HIDDEN_SIZES=[128, 128]
 # tree    the DAgger loop with a decision-tree student (VIPER-style); saves if/then rules
 # qbn     extracts a finite-state machine from the teacher's GRU memory with quantised
 #         bottleneck networks (Koul et al., 2019); requires demonstrations with hidden states
-METHOD=tree
+METHOD=qbn
 # Students are saved to <run>/students/<kind>/<YYYY-MM-DD_HHMMSS>[_<STUDENT_LABEL>]/, where kind is
 # qbn-h<QBN_HIDDEN_LATENT>o<QBN_OBS_LATENT>, tree-d<TREE_MAX_DEPTH>, bc or dagger. Optional label.
-STUDENT_LABEL=baseline
+STUDENT_LABEL=koul-features-dagger
 
 # ---------------------------------------------------------------------------
 # Decision tree (METHOD=tree): the memoryless baseline from the proposal
@@ -57,7 +57,7 @@ BC_EVAL_EPISODES=20
 # ---------------------------------------------------------------------------
 # Ternary bottleneck units for the hidden state and the observation (up to 3^k states or symbols).
 # More units are more faithful but give larger machines and more unseen (state, symbol) pairs.
-QBN_HIDDEN_LATENT=4
+QBN_HIDDEN_LATENT=5
 QBN_OBS_LATENT=5
 # Activation rounded to -1, 0 or +1 in both QBNs:
 #   tanh  tanh(x)
@@ -130,7 +130,7 @@ QBN_DAGGER_KEEP_BEST=True
 # round). The source's seed, validation split and QBN settings replace those in this file. Unset =
 # train from scratch. Students saved before this setting existed can be continued, but without
 # their earlier DAgger games or optimiser state.
-QBN_MMN_INIT=
+# QBN_MMN_INIT=output/5m_vs_6m/blue/qmix/2026-12-02_210932/students/qbn-h4o5/2026-12-10_212457_koul-features
 
 # Merge states that rank actions identically and have equivalent transitions.
 QBN_MINIMISE=True
