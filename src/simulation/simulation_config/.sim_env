@@ -12,7 +12,7 @@ ENV_NAME=HeuristicEnemySMAX
 
 # SMAX scenario (e.g. 3m, 2s3z, 5m_vs_6m, 3s5z). With TRAIN_TEAM=red_team it must match the map
 # the blue FSM was extracted on.
-MAP_NAME=2s3z
+MAP_NAME=5m_vs_6m
 
 # Keyword arguments for the environment (JSON). Defaults:
 #   see_enemy_actions=true   observations include enemies' last actions
@@ -25,7 +25,7 @@ ENV_KWARGS={"see_enemy_actions": true, "walls_cause_death": true, "attack_mode":
 # ---------------------------------------------------------------------------
 
 # Train the learning team in a new run folder.
-TRAIN=True
+TRAIN=False
 
 # Evaluate a run and save its summary, demonstrations and replays. Evaluates the run just
 # trained; otherwise RUN_ID, or the newest run with trained weights.
@@ -54,12 +54,12 @@ RED_APPROACH_SHAPING=2
 
 # Optional suffix for new run folders (<YYYY-MM-DD_HHMMSS>_<label>). Team, algorithm and opponent
 # are already part of the path.
-RUN_LABEL=oracle
+RUN_LABEL=
 
 # Run to evaluate when TRAIN=False, by folder name (e.g. 2026-11-12_214029). Unset: the newest
 # run with trained weights (for red against an FSM, the newest run against FSM_PATH).
 # Not used by distillation, which reads EXPERT_RUN in .fsm_env.
-RUN_ID=
+RUN_ID=2026-12-05_233844
 
 # Keep the parameters with the best greedy test win rate during training (IQL, VDN, QMIX) as the
 # run's weights; the final parameters are also saved as train/weights_final.safetensors.
@@ -74,7 +74,7 @@ EPISODES=300
 
 # SMAX's time limit for evaluation only (unset = 100, as in training and distillation). Results go
 # to <eval folder>_steps<N>/, e.g. eval_vs_blue-vdn_steps200/, beside the 100-step evaluation.
-# EVAL_MAX_STEPS=100
+# EVAL_MAX_STEPS=1000
 
 # Number of episodes also saved as replays for the viewer (0 = none).
 REPLAY_EPISODES=5
